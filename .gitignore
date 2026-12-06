@@ -1,0 +1,37 @@
+﻿# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Node / Web
+node_modules/
+.next/
+dist/
+build/
+
+# Android / Gradle
+.gradle/
+.kotlin/
+**/build/
+local.properties
+*.apk
+
+# Local secrets, databases, caches & large archives
+.env
+.env.local
+*.log
+*.db
+*.sqlite*
+*.zip
+*.7z
+*.rar
+*.exe
+*.msi
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

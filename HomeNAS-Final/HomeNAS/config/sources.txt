@@ -1,0 +1,5 @@
+# One source per line:  Display Name | Path
+# The path can be a whole drive (D:\) or any folder.
+# Edit in Notepad, save, then restart with Start-Server.bat.
+
+Shared Drop | Shares
