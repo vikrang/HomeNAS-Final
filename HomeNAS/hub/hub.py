@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.4"
+VERSION = "2.5"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -2294,6 +2294,60 @@ def phone_open(ip, root, path):
     return urllib.request.urlopen(req, timeout=30)
 
 
+class _BodyReader:
+    def __init__(self, read, length):
+        self._read = read
+        self.left = length
+
+    def read(self, n=-1):
+        if self.left <= 0:
+            return b""
+        if n is None or n < 0:
+            n = self.left
+        data = self._read(min(n, self.left))
+        self.left -= len(data)
+        return data
+
+
+def phone_upload(ip, root, path, name, read, length):
+    p = phone_target(ip)
+    name = safe_name(str(name or ""))
+    if not name:
+        raise ValueError("file name missing")
+    qs = urllib.parse.urlencode({"root": str(root), "path": path or "",
+                                 "name": name, "t": p["token"]})
+    conn = http.client.HTTPConnection(p["ip"], int(p["port"]), timeout=120)
+    try:
+        conn.request("POST", "/upload?" + qs, body=_BodyReader(read, length),
+                     headers={"Content-Length": str(length),
+                              "Content-Type": "application/octet-stream"})
+        resp = conn.getresponse()
+        raw = resp.read()
+    finally:
+        conn.close()
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        data = {}
+    if resp.status != 200 or not data.get("ok"):
+        raise RuntimeError(data.get("error") or "phone refused the upload")
+    return data
+
+
+def phone_mkdir(ip, root, path, name):
+    p = phone_target(ip)
+    name = safe_name(str(name or ""))
+    if not name:
+        raise ValueError("folder name missing")
+    qs = urllib.parse.urlencode({"root": str(root), "path": path or "",
+                                 "name": name, "t": p["token"]})
+    req = urllib.request.Request(_phone_url(p, "/mkdir?" + qs),
+                                 data=b"", method="POST",
+                                 headers={"User-Agent": "HomeNAS/" + VERSION})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
 # ---------------------------------------------------------------- peer copy
 
 _PEER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.\-_]{0,62})$")
@@ -3515,6 +3569,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)}, 400)
             return
 
+        if path == "/api/phone/upload":
+            try:
+                q = self._query()
+                ip = (q.get("ip") or [""])[0]
+                root = (q.get("root") or ["0"])[0]
+                rel = (q.get("path") or [""])[0]
+                name = (q.get("name") or [""])[0]
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    self._json({"ok": False, "error": "empty upload"}, 400)
+                    return
+                result = phone_upload(ip, root, rel, name, self.rfile.read, length)
+                self._json({"ok": True, "entry": result})
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)}, 400)
+            except Exception as e:
+                log("phone upload failed: %r" % e)
+                self._json({"ok": False, "error": str(e)}, 502)
+            return
+
         if path == "/api/peer/upload":
             if self.headers.get("X-HomeNAS") != "1":
                 self._json({"ok": False, "error": "upload header missing"}, 403)
@@ -3645,6 +3719,19 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     log("peer fs failed: %r" % e)
                     self._json({"ok": False, "error": str(e)}, 500)
+            elif path == "/api/phone/mkdir":
+                try:
+                    result = phone_mkdir(str(data.get("ip") or ""),
+                                         str(data.get("root") or "0"),
+                                         str(data.get("path") or ""),
+                                         str(data.get("name") or ""))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                    return
+                except Exception as e:
+                    self._json({"ok": False, "error": str(e)}, 502)
+                    return
+                self._json(result)
             elif path == "/api/phone/announce":
                 try:
                     result = phone_announce(self.client_address[0], data)

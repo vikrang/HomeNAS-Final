@@ -597,7 +597,7 @@ async function openPhonePath(ph, name = "") {
     setView("files", false);
     history.replaceState(null, "", "#files");
     renderFiles();
-    toast("Phone storage · read-only");
+    toast("Phone storage · open files here, or send new ones to this folder.");
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -860,7 +860,7 @@ function renderCrumbs() {
 
 function phoneReadonly() {
   if (!state.phone) return false;
-  toast("Phone storage is read-only — those files live on the phone. Download copies them here.", true);
+  toast("Delete, rename and move are off for phone storage. You can still send files here.", true);
   return true;
 }
 
@@ -960,9 +960,9 @@ function ensureRemoteDir(base, relDirs, made) {
 }
 
 async function uploadFiles(fileList, keepTree) {
-  if (phoneReadonly()) return;
   const files = Array.from(fileList);
   if (!files.length) return;
+  const ph = state.phone ? { ...state.phone } : null;
   const made = new Set();
   const total = files.reduce((a, f) => a + f.size, 0);
   let done = 0;
@@ -973,29 +973,58 @@ async function uploadFiles(fileList, keepTree) {
     const f = files[i];
     try {
       let dir = state.path;
+      let rel = ph ? ph.rel : "";
       if (keepTree && f.webkitRelativePath) {
         const segs = f.webkitRelativePath.split("/").slice(0, -1);
-        dir = await ensureRemoteDir(state.path, segs, made);
+        if (ph) rel = await ensurePhoneDir(ph, rel, segs, made);
+        else dir = await ensureRemoteDir(state.path, segs, made);
       }
-      await uploadOne(f, dir, (loaded) => {
+      const onp = (loaded) => {
         const pct = total ? Math.round(100 * (done + loaded) / total) : 0;
         $("#uploadBar").style.width = pct + "%";
-        $("#uploadText").textContent = `Uploading ${i + 1}/${files.length} · ${f.name}`;
-      });
+        $("#uploadText").textContent =
+          `${ph ? "Sending" : "Uploading"} ${i + 1}/${files.length} · ${f.name}`;
+      };
+      if (ph) await uploadToPhone(f, ph, rel, onp);
+      else await uploadOne(f, dir, onp);
       done += f.size;
     } catch (e) {
       toast(`Upload failed: ${f.name} — ${e.message}`, true);
     }
   }
   $("#uploadStatus").hidden = true;
-  toast(`Uploaded ${files.length} file${files.length === 1 ? "" : "s"}`);
   await openPath(state.path);
+  toast(ph ? `Sent ${files.length} file${files.length === 1 ? "" : "s"} to the phone`
+           : `Uploaded ${files.length} file${files.length === 1 ? "" : "s"}`);
+}
+
+async function ensurePhoneDir(ph, rel, segs, made) {
+  let cur = rel;
+  for (const seg of segs) {
+    const parent = cur;
+    cur = cur ? cur + "/" + seg : seg;
+    if (made.has(cur)) continue;
+    try {
+      await api("/api/phone/mkdir", { ip: ph.ip, root: ph.root, path: parent, name: seg });
+    } catch (e) { /* may already exist */ }
+    made.add(cur);
+  }
+  return cur;
 }
 
 function uploadOne(file, dir, onProgress) {
+  return xhrUpload(file, `/api/fs/upload?dir=${enc(dir)}&name=${enc(file.name)}`, onProgress);
+}
+
+function uploadToPhone(file, ph, rel, onProgress) {
+  const url = `/api/phone/upload?ip=${enc(ph.ip)}&root=${enc(ph.root)}`
+    + `&path=${enc(rel)}&name=${enc(file.name)}`;
+  return xhrUpload(file, url, onProgress);
+}
+
+function xhrUpload(file, url, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    const url = `/api/fs/upload?dir=${enc(dir)}&name=${enc(file.name)}`;
     xhr.open("POST", url);
     xhr.setRequestHeader("X-HomeNAS", "1");
     xhr.setRequestHeader("Content-Type", "application/octet-stream");

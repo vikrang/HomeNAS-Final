@@ -1,4 +1,4 @@
 {
-  "version": "2.4",
-  "notes": "Expose-all drives, clear missing-drive errors, phone folder upload (APK 2.3), update alerts."
+ "version": "2.5",
+ "notes": "Send files from PC to phone (read-only except upload), phone folder upload, clearer labels."
 }
