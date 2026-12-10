@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.5"
+VERSION = "2.6"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -2247,6 +2247,25 @@ def phone_announce(ip, data):
     return phones_public()
 
 
+_phone_probe = {}
+
+
+def _phone_reachable(ip, port):
+    now = time.time()
+    ts, ok = _phone_probe.get(ip, (0.0, False))
+    if now - ts > 30:
+        ok = False
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.4)
+            ok = s.connect_ex((ip, int(port or 8091))) == 0
+            s.close()
+        except OSError:
+            ok = False
+        _phone_probe[ip] = (now, ok)
+    return ok
+
+
 def phones_public():
     now = time.time()
     with _phone_lock:
@@ -2254,9 +2273,12 @@ def phones_public():
     out = []
     for ip, p in reg.items():
         last = int(p.get("last") or 0)
+        online = (now - last) < 90
+        if not online and now - last < 3600 and _phone_reachable(ip, p.get("port")):
+            online = True
         out.append({"ip": ip, "port": int(p.get("port") or 0), "name": p.get("name") or ip,
                     "roots": p.get("roots") or [], "last": last,
-                    "online": (now - last) < 90})
+                    "online": online})
     out.sort(key=lambda p: p["name"].lower())
     return out
 
@@ -2281,8 +2303,13 @@ def phone_list(ip, root, path):
         urllib.parse.quote(str(root)), urllib.parse.quote(path or ""),
         urllib.parse.quote(p["token"])))
     req = urllib.request.Request(url, headers={"User-Agent": "HomeNAS/" + VERSION})
-    with urllib.request.urlopen(req, timeout=8) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise ValueError("the phone could not open that folder (%d)" % e.code)
+    except (urllib.error.URLError, OSError):
+        raise ValueError("phone is not reachable - open the HomeNAS app on it")
 
 
 def phone_open(ip, root, path):
@@ -2291,7 +2318,12 @@ def phone_open(ip, root, path):
         urllib.parse.quote(str(root)), urllib.parse.quote(path or ""),
         urllib.parse.quote(p["token"])))
     req = urllib.request.Request(url, headers={"User-Agent": "HomeNAS/" + VERSION})
-    return urllib.request.urlopen(req, timeout=30)
+    try:
+        return urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as e:
+        raise ValueError("the phone could not open that file (%d)" % e.code)
+    except (urllib.error.URLError, OSError):
+        raise ValueError("phone is not reachable - open the HomeNAS app on it")
 
 
 class _BodyReader:

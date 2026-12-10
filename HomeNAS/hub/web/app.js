@@ -241,6 +241,7 @@ function renderStatus(st) {
   if (exposeChk) exposeChk.checked = !!st.exposeAll;
   renderMachines(st);
   renderRailDrives(st);
+  renderPhoneRail(st);
   renderHome(st, phoneUrl);
   renderDrivesView(st);
   renderDevices(st);
@@ -1599,6 +1600,20 @@ async function toggleAutostart() {
 }
 
 /* ---------------------------------------------------------------- drives */
+function renderPhoneRail(st) {
+  const card = $("#phoneRailCard");
+  if (!card) return;
+  const phones = (st.phones || []).filter(p => (p.roots || []).length);
+  card.hidden = !phones.length;
+  if (!phones.length) return;
+  $("#phoneRailList").innerHTML = phones.flatMap(p =>
+    p.roots.map((rootName, i) =>
+      `<button class="drive" data-phoneopen="phone://${esc(p.ip)}/${i}"${p.online ? "" : ' style="opacity:.55"'} title="${p.online ? "Open this phone folder (read-only except uploads)" : "Open the HomeNAS app on the phone to reconnect"}">
+        <span class="d-icon">${svg("phone")}</span>
+        <span class="d-text"><b>${esc(p.name)}</b><i>${esc(rootName)} · ${p.online ? "shared · read-only" : "off — open the app"}</i></span>
+      </button>`)).join("");
+}
+
 function renderDrivesView(st) {
   const sources = st.sources || [];
   const cards = (st.disks || []).map(d => {
@@ -1631,7 +1646,7 @@ function renderDrivesView(st) {
   $("#driveCards").innerHTML = cards.join("") ||
     `<p class="fine">No physical drives were detected. Use “Add folder” to share any directory.</p>`;
 
-  $("#sourceList").innerHTML = sources.map(s =>
+  const driveRows = sources.map(s =>
     `<div class="source-row${s.exists ? "" : " off"}">
       <span class="d-icon">${svg("folder")}</span>
       <span class="sr-text"><b>${esc(srcLabel(s))}</b><i>${s.exists ? esc(s.path) + " · " + fmtBytes(s.free) + " free" : esc(s.path) + " · not connected"}</i></span>
@@ -1639,7 +1654,18 @@ function renderDrivesView(st) {
         <button class="icon-btn small" data-browse="${esc(s.path)}" title="${s.exists ? "Open" : "Not connected"}">${svg("chev-r")}</button>
         <button class="icon-btn small danger" data-removesource="${esc(s.path)}" title="Remove">${svg("x")}</button>
       </span>
-    </div>`).join("") || `<p class="fine">No shared folders yet. Add one above.</p>`;
+    </div>`).join("");
+  const phoneRows = (st.phones || []).flatMap(p =>
+    (p.roots || []).map((rootName, i) =>
+      `<div class="source-row${p.online ? "" : " off"}" data-phoneopen="phone://${esc(p.ip)}/${i}" title="${p.online ? "Open this phone folder (read-only except uploads)" : "Open the HomeNAS app on the phone to reconnect"}">
+        <span class="d-icon">${svg("phone")}</span>
+        <span class="sr-text"><b>Phone: ${esc(p.name)}</b><i>${esc(rootName)} · ${p.online ? "shared · read-only" : "off — open the app"}</i></span>
+        <span style="display:flex;gap:4px">
+          <button class="icon-btn small" title="Open">${svg("chev-r")}</button>
+        </span>
+      </div>`)).join("");
+  $("#sourceList").innerHTML = driveRows + phoneRows ||
+    `<p class="fine">No shared folders yet. Add one above.</p>`;
 
   if (state.cloudProviders) renderCloud(st);
   else loadCloud(st);
@@ -2681,6 +2707,10 @@ function bindEvents() {
     const m = e.target.closest("[data-machine]");
     if (m) selectMachine(m.dataset.machine);
   });
+  $("#phoneRailList").addEventListener("click", e => {
+    const ph = e.target.closest("[data-phoneopen]");
+    if (ph) openPath(ph.dataset.phoneopen);
+  });
   $("#driveList").addEventListener("click", e => {
     const rw = e.target.closest("[data-railwake]");
     if (rw) return wakeDevice(rw.dataset.railwake);
@@ -2698,6 +2728,7 @@ function bindEvents() {
     const s = e.target.closest("[data-source]");
     if (s) openPath(s.dataset.source);
   });
+
 
   $("#fileRootSel").addEventListener("change", e => {
     if (e.target.value) openPath(e.target.value);
@@ -3001,6 +3032,8 @@ function bindEvents() {
     if (c) return openPath(c.dataset.cardOpen);
   });
   $("#sourceList").addEventListener("click", async e => {
+    const ph = e.target.closest("[data-phoneopen]");
+    if (ph) return openPath(ph.dataset.phoneopen);
     const b = e.target.closest("[data-browse]");
     if (b) return openPath(b.dataset.browse);
     const r = e.target.closest("[data-removesource]");

@@ -66,7 +66,7 @@
 <header class="topbar">
   <div class="brand">
     <span class="logo"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3v8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span>
-    <div class="brand-text"><b>HomeNAS</b><span class="chip" id="brandVer">v2.5</span></div>
+    <div class="brand-text"><b>HomeNAS</b><span class="chip" id="brandVer">v2.6</span></div>
   </div>
 
   <nav class="tabs" id="tabs">
@@ -100,6 +100,11 @@
     <section class="rail-card grow">
       <div class="rail-head"><span id="railDrivesTitle">Drives</span><button class="icon-btn small" id="railDrives" title="Refresh"><svg class="i"><use href="#i-refresh"/></svg></button></div>
       <div id="driveList" class="drive-list"></div>
+    </section>
+
+    <section class="rail-card" id="phoneRailCard" hidden>
+      <div class="rail-head"><span>Phone storage</span></div>
+      <div id="phoneRailList" class="drive-list"></div>
     </section>
 
     <button class="phone-card" id="phoneCard" title="Copy address">
