@@ -16,7 +16,8 @@ const state = {
   dir: 1,
   layout: localStorage.getItem("hn.layout") || "list",
   search: "",
-  media: { items: [], kind: "all", root: "", name: "", busy: false, token: 0, pending: null, limit: 400, sel: new Set() },
+  remote: null,
+  media: { items: [], kind: "all", root: "", name: "", peer: null, busy: false, token: 0, pending: null, limit: 400, sel: new Set(), addScan: false },
   mediaLimit: 400,
   player: { items: [], idx: -1, timer: null, query: "" },
   lan: null,
@@ -35,6 +36,7 @@ const state = {
           dlg: { side: "", host: "", path: "", atRoots: true, parent: null, entries: [] } },
   rail: { sel: "local", host: "", name: "", roots: null, busy: false, error: "" },
   twin: { ready: false, active: "l", busy: false, l: null, r: null },
+  artV: Date.now(),
 };
 
 const ICON = {
@@ -42,9 +44,9 @@ const ICON = {
   arc: "archive", txt: "text", code: "code", file: "file",
 };
 const KIND = {
-  img: new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "avif", "svg"]),
-  vid: new Set(["mp4", "webm", "mkv", "mov", "avi", "m4v"]),
-  aud: new Set(["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "ape"]),
+  img: new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "avif", "svg", "tif", "tiff", "jfif"]),
+  vid: new Set(["mp4", "webm", "mkv", "mov", "avi", "m4v", "mpg", "mpeg", "wmv", "flv", "3gp", "m2ts", "mts", "ts", "vob"]),
+  aud: new Set(["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "ape", "m4b", "amr", "mid", "midi", "aif"]),
   pdf: new Set(["pdf"]),
   arc: new Set(["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"]),
   txt: new Set(["txt", "md", "log", "ini", "cfg", "conf", "csv", "rtf"]),
@@ -229,6 +231,23 @@ function otherDevices(st) {
   return (st.devices || []).filter(d => d.name.toLowerCase() !== String(st.host).toLowerCase());
 }
 
+function lanComputers(st) {
+  const hosts = (state.lan && state.lan.hosts) || [];
+  const known = st.devices || [];
+  const macKey = m => String(m || "").replace(/[^0-9A-Fa-f]/g, "").toUpperCase();
+  const knownMacs = new Set(known.filter(d => d.mac).map(d => macKey(d.mac)));
+  const knownIps = new Set(known.filter(d => d.ip).map(d => d.ip));
+  const knownNames = new Set(known.map(d => String(d.name).toLowerCase()));
+  return hosts.filter(h => {
+    if (!h.ip || h.this || h.away || h.paired) return false;
+    if (!["pc", "file", "nas"].includes(h.kind)) return false;
+    if (h.mac && knownMacs.has(macKey(h.mac))) return false;
+    if (knownIps.has(h.ip)) return false;
+    if (h.hostname && knownNames.has(String(h.hostname).toLowerCase())) return false;
+    return true;
+  });
+}
+
 function renderStatus(st) {
   $("#cpuChip").textContent = st.cpu + "%";
   $("#ramChip").textContent = st.memPct + "%";
@@ -330,15 +349,24 @@ function selectMachine(name) {
   const st = state.status || {};
   if (!name || name === "local") {
     state.rail = { sel: "local", host: "", name: st.host || "This PC", roots: null, busy: false, error: "" };
+    state.remote = null;
     renderMachines(st);
     renderRailDrives(st);
     renderDevices(st);
+    if (state.view === "drives") renderDrivesView(st);
+    if (state.view === "files" && state.status) {
+      const first = (st.sources || []).find(s => s.exists);
+      if (first) openPath(first.path, first.name);
+    }
+    if (state.view === "media") { state.media.peer = null; scanMedia(); }
     return;
   }
   state.rail = { sel: name, host: railMachineIp(name), name, roots: null, busy: true, error: "" };
   renderMachines(st);
   renderRailRoots();
   renderDevices(st);
+  if (state.view === "drives") renderDrivesView(st);
+  if (state.view === "media") scanPeerMedia(state.rail.host, "", name);
   loadRailRoots();
 }
 
@@ -359,6 +387,10 @@ async function loadRailRoots() {
     if (state.rail === r) {
       r.busy = false;
       renderRailRoots();
+      if (state.view === "drives" && state.status) renderDrivesView(state.status);
+      if (state.view === "files" && !state.remote && r.roots && r.roots.length) {
+        openPeerPath(r.host, r.roots[0].path, r.roots[0].name);
+      }
     }
   }
 }
@@ -383,22 +415,10 @@ function renderRailRoots() {
   }
   const roots = r.roots || [];
   box.innerHTML = roots.map(s => `
-    <button class="drive plain" data-rhost="${esc(r.host)}" data-rpath="${esc(s.path)}" title="Browse ${esc(s.path)}">
+    <button class="drive plain" data-rhost="${esc(r.host)}" data-rpath="${esc(s.path)}" data-rname="${esc(s.name)}" title="Browse ${esc(s.path)}">
       <span class="d-icon">${svg("folder")}</span>
       <span class="d-text"><b>${esc(s.name)}</b><i>${s.total ? fmtBytes(s.free) + " free of " + fmtBytes(s.total) : esc(s.path)}</i></span>
     </button>`).join("") || `<p class="fine" style="padding:6px 8px">That PC shares no folders yet. Add them on its Drives tab.</p>`;
-}
-
-function openRailDrive(host, path) {
-  renderPeer(state.status);
-  const sel = $("#peerFromSel");
-  if (sel && Array.from(sel.options).some(o => o.value === host)) sel.value = host;
-  state.peer.from = sel ? sel.value : host;
-  state.peer.items = [];
-  state.peer.sel.clear();
-  state.peer.fromPath = path;
-  updatePeerUi();
-  openPeerDialog("from", path);
 }
 
 function renderRailDrives(st) {
@@ -485,25 +505,38 @@ function setView(name, push = true) {
   VIEWS.forEach(v => $("#view-" + v).classList.toggle("is-active", v === name));
   if (push) history.replaceState(null, "", "#" + name);
   localStorage.setItem("hn.view", name);
-  if (name === "files" && !state.path) {
-    const first = (state.status?.sources || []).find(s => s.exists);
-    if (first) openSource(first);
-  } else if (name === "files" && !state.entries.length && !state.loading) {
-    openPath(state.path, state.rootName);
+  if (name === "files") {
+    if (state.rail.sel !== "local" && !state.remote) {
+      const rr = state.rail.roots && state.rail.roots[0];
+      if (rr) { openPeerPath(state.rail.host, rr.path, rr.name); return; }
+      if (!state.rail.busy) loadRailRoots();
+      return;
+    }
+    if (state.rail.sel === "local" && state.remote) state.remote = null;
+    if (!state.path) {
+      const first = (state.status?.sources || []).find(s => s.exists);
+      if (first) openSource(first);
+    } else if (!state.entries.length && !state.loading) {
+      openPath(state.path, state.rootName);
+    }
   }
   if (name === "media") {
     $("#mediaWhere").textContent = state.media.items.length
       ? `${state.media.items.length} items from ${state.media.name}`
       : "Scan a drive to collect photos, videos and audio in one wall.";
     renderDlna(state.status);
-    if (!state.media.items.length && !state.media.busy) scanMedia();
+    if (!state.media.items.length && !state.media.busy) {
+      if (state.rail.sel !== "local") scanPeerMedia(state.rail.host, "", state.rail.name);
+      else scanMedia();
+    }
   }
   if (name === "twin") twinInit();
   if (name === "drives" && state.status) renderDrivesView(state.status);
   if (name === "devices" && state.status) renderDevices(state.status);
   if (name === "devices") {
     renderLan();
-    if (!state.lan && !state.lanBusy) scanLan();
+    const stale = !state.lan || (Date.now() / 1000 - (state.lan.scanned || 0) > 60);
+    if (stale && !state.lanBusy) scanLan();
   }
   if (name === "printers") {
     if (state.status) $("#printerHost").textContent = state.status.host || "this PC";
@@ -541,10 +574,12 @@ function srcLabel(s) {
   return named ? s.name : s.name + suf;
 }
 
-async function openPath(path, name = "") {
+async function openPath(path, name = "", host = "") {
+  if (host && !isSelfHost(host)) return openPeerPath(host, path, name);
   const ph = phonePart(path);
   if (ph) return openPhonePath(ph, name);
   state.phone = null;
+  state.remote = null;
   const dead = deadSource(path);
   if (dead) {
     toast(`${dead.name} is not connected — plug the drive in, then reopen.`, true);
@@ -586,6 +621,7 @@ async function openPhonePath(ph, name = "") {
   try {
     const d = await api(`/api/phone/list?ip=${enc(ph.ip)}&root=${enc(ph.root)}&path=${enc(ph.rel)}`);
     const base = `phone://${ph.ip}/${ph.root}`;
+    state.remote = null;
     state.phone = { ip: ph.ip, root: ph.root, rel: ph.rel };
     state.path = base + (ph.rel ? "/" + ph.rel : "");
     state.root = base;
@@ -604,6 +640,48 @@ async function openPhonePath(ph, name = "") {
   } finally {
     state.loading = false;
   }
+}
+
+async function openPeerPath(host, path, name = "") {
+  state.loading = true;
+  try {
+    const data = await api(`/api/peer/browse?host=${enc(host)}&path=${enc(path)}`);
+    const label = state.rail && state.rail.sel !== "local" && state.rail.name ? state.rail.name : host;
+    state.phone = null;
+    state.remote = { host, name: label };
+    state.path = data.path;
+    state.root = data.root;
+    state.rootName = label + " · " + (data.rootName || name || data.root);
+    state.entries = data.entries || [];
+    state.selected.clear();
+    updateSelBar();
+    state.search = "";
+    $("#searchInput").value = "";
+    setView("files", false);
+    history.replaceState(null, "", "#files");
+    renderFiles();
+    toast(`Browsing ${label} — read-only here. Use Twin to copy files between PCs.`);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    state.loading = false;
+  }
+}
+
+function navTo(path) {
+  if (state.remote) return openPeerPath(state.remote.host, path);
+  return openPath(path);
+}
+
+function viewUrl(path, inline = true) {
+  if (state.remote) return twinFileUrl(state.remote.host, path, inline);
+  return fileUrl(path, inline);
+}
+
+function remoteReadonly() {
+  if (!state.remote) return false;
+  toast("This is another PC's folder — read-only here. Use Twin to copy files across.", true);
+  return true;
 }
 
 function sortEntries(rows) {
@@ -626,8 +704,16 @@ function visibleEntries() {
 function renderFiles() {
   renderCrumbs();
   const rows = visibleEntries();
+  const remote = !!state.remote;
   const totalSize = rows.reduce((a, e) => a + (e.size || 0), 0);
-  $("#fileMeta").textContent = `${rows.length} item${rows.length === 1 ? "" : "s"} · ${fmtBytes(totalSize)}`;
+  $("#fileMeta").textContent = `${rows.length} item${rows.length === 1 ? "" : "s"} · ${fmtBytes(totalSize)}` +
+    (remote ? ` · ${state.remote.name} · read-only` : "");
+  const upLabel = $("#uploadInput") && $("#uploadInput").closest("label");
+  const dirLabel = $("#uploadDir") && $("#uploadDir").closest("label");
+  const mk = $("#newFolderBtn");
+  if (upLabel) upLabel.hidden = remote;
+  if (dirLabel) dirLabel.hidden = remote;
+  if (mk) mk.hidden = remote;
   $("#fileEmpty").hidden = rows.length > 0;
   $("#fileList").hidden = state.layout !== "list" || rows.length === 0;
   $("#fileGrid").hidden = state.layout !== "grid" || rows.length === 0;
@@ -638,12 +724,12 @@ function renderFiles() {
 
   if (state.layout === "list") {
     $("#fileList").innerHTML = `
-      <div class="ft-head"><label class="ft-check"><input type="checkbox" id="selAll" title="Select all in this folder"></label><span>Name</span><span>Size</span><span>Modified</span><span></span></div>` +
+      <div class="ft-head"><label class="ft-check">${remote ? "" : `<input type="checkbox" id="selAll" title="Select all in this folder">`}</label><span>Name</span><span>Size</span><span>Modified</span><span></span></div>` +
       rows.map(e => {
         const k = kindOf(e);
         const sel = state.selected.has(e.path);
         return `<div class="ft-row ${sel ? "is-selected" : ""}" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-name="${esc(e.name)}">
-          <label class="ft-check"><input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}></label>
+          <label class="ft-check">${remote ? "" : `<input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}>`}</label>
           <div class="ft-name">
             <span class="f-ico ${k}">${svg(ICON[k])}</span>
             <button data-open="${esc(e.path)}" data-kind="${e.dir ? "dir" : "file"}">${esc(e.name)}</button>
@@ -651,9 +737,9 @@ function renderFiles() {
           <span class="ft-size">${e.dir ? "—" : fmtBytes(e.size)}</span>
           <span class="ft-date">${fmtDate(e.mtime)}</span>
           <div class="ft-actions">
-            ${e.dir ? "" : `<a class="icon-btn" href="${fileUrl(e.path, false)}" title="Download">${svg("download")}</a>`}
-            <button class="icon-btn" data-act="rename" title="Rename">${svg("pencil")}</button>
-            <button class="icon-btn danger" data-act="delete" title="Delete">${svg("trash")}</button>
+            ${e.dir ? "" : `<a class="icon-btn" href="${viewUrl(e.path, false)}" title="Download">${svg("download")}</a>`}
+            ${remote ? "" : `<button class="icon-btn" data-act="rename" title="Rename">${svg("pencil")}</button>
+            <button class="icon-btn danger" data-act="delete" title="Delete">${svg("trash")}</button>`}
           </div>
         </div>`;
       }).join("");
@@ -662,17 +748,17 @@ function renderFiles() {
       const k = kindOf(e);
       const sel = state.selected.has(e.path);
       const thumb = k === "img"
-        ? `<img src="${fileUrl(e.path)}" alt="" loading="lazy">`
+        ? `<img src="${viewUrl(e.path)}" alt="" loading="lazy">`
         : svg(ICON[k]);
       return `<div class="f-tile ${sel ? "is-selected" : ""}" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-name="${esc(e.name)}">
-        <label class="ft-check t-select"><input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}></label>
+        <label class="ft-check t-select">${remote ? "" : `<input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}>`}</label>
         <div class="thumb${k === "img" ? "" : " f-ico " + k}">${thumb}</div>
         <button class="t-name" data-open="${esc(e.path)}" data-kind="${e.dir ? "dir" : "file"}">${esc(e.name)}</button>
         <span class="t-meta">${e.dir ? "Folder" : fmtBytes(e.size)} · ${fmtDate(e.mtime)}</span>
         <div class="t-actions">
-          ${e.dir ? "" : `<a class="icon-btn" href="${fileUrl(e.path, false)}" title="Download">${svg("download")}</a>`}
-          <button class="icon-btn" data-act="rename" title="Rename">${svg("pencil")}</button>
-          <button class="icon-btn danger" data-act="delete" title="Delete">${svg("trash")}</button>
+          ${e.dir ? "" : `<a class="icon-btn" href="${viewUrl(e.path, false)}" title="Download">${svg("download")}</a>`}
+          ${remote ? "" : `<button class="icon-btn" data-act="rename" title="Rename">${svg("pencil")}</button>
+          <button class="icon-btn danger" data-act="delete" title="Delete">${svg("trash")}</button>`}
         </div>
       </div>`;
     }).join("");
@@ -688,7 +774,7 @@ function updateSelBar() {
   const n = state.selected.size;
   const bar = $("#selBar");
   if (!bar) return;
-  bar.hidden = n === 0;
+  bar.hidden = n === 0 || !!state.remote;
   $("#selCount").textContent = n + " selected";
   const one = n === 1 ? selectedEntries()[0] : null;
   $("#selViewBtn").hidden = !one;
@@ -699,8 +785,8 @@ function updateSelBar() {
 function viewSelected() {
   const e = selectedEntries()[0];
   if (!e) return;
-  if (e.dir) openPath(e.path);
-  else preview(e);
+  if (e.dir) navTo(e.path);
+  else preview(e, state.remote ? state.remote.host : "");
 }
 
 function renameSelected() {
@@ -737,7 +823,7 @@ function selectAllVisible(on) {
 }
 
 async function deleteSelected() {
-  if (phoneReadonly()) return;
+  if (phoneReadonly() || remoteReadonly()) return;
   const paths = Array.from(state.selected);
   if (!paths.length) return;
   const ok = await askConfirm({
@@ -761,7 +847,7 @@ async function deleteSelected() {
 
 async function openDest(mode) {
   if (!state.selected.size) return;
-  if (phoneReadonly()) return;
+  if (phoneReadonly() || remoteReadonly()) return;
   state.dest = { mode, path: state.path, root: state.root };
   $("#destTitle").textContent = mode === "copy" ? "Copy selected items to…" : "Move selected items to…";
   $("#destGoBtn").textContent = mode === "copy" ? "Copy here" : "Move here";
@@ -866,7 +952,7 @@ function phoneReadonly() {
 }
 
 async function renameEntry(entry) {
-  if (phoneReadonly()) return;
+  if (phoneReadonly() || remoteReadonly()) return;
   const name = await askText({
     title: "Rename",
     hint: entry.name,
@@ -882,7 +968,7 @@ async function renameEntry(entry) {
 }
 
 async function deleteEntry(entry) {
-  if (phoneReadonly()) return;
+  if (phoneReadonly() || remoteReadonly()) return;
   const ok = await askConfirm({
     title: "Delete “" + entry.name + "”?",
     text: entry.dir
@@ -909,7 +995,7 @@ function isSelfHost(host) {
 
 function twinFileUrl(host, path, inline) {
   if (isSelfHost(host)) return fileUrl(path, inline);
-  return `/api/peer/file?host=${enc(host)}&path=${enc(path)}` + (inline ? "&inline=1" : "");
+  return `/api/peer/file?host=${enc(host)}&path=${enc(path)}` + (inline ? "&inline=1" : "&dl=1");
 }
 
 async function preview(entry, host = "") {
@@ -961,6 +1047,7 @@ function ensureRemoteDir(base, relDirs, made) {
 }
 
 async function uploadFiles(fileList, keepTree) {
+  if (remoteReadonly()) return;
   const files = Array.from(fileList);
   if (!files.length) return;
   const ph = state.phone ? { ...state.phone } : null;
@@ -1070,6 +1157,7 @@ async function runMediaScan(meta) {
   const token = ++state.media.token;
   const btn = $("#scanBtn");
   state.media.busy = true;
+  state.media.peer = null;
   state.media.root = meta.root;
   state.media.name = meta.name || meta.root;
   state.media.items = [];
@@ -1122,12 +1210,70 @@ function switchMediaRoot() {
   state.media.token++;
   state.media.items = [];
   state.media.sel.clear();
+  state.media.peer = null;
   state.media.root = meta.root;
   state.media.name = meta.name;
   $("#mediaGrid").innerHTML = "";
   $("#mediaEmpty").hidden = true;
   $("#mediaWhere").textContent = `Scanning ${meta.name}…`;
   scanMedia(meta);
+}
+
+async function scanPeerMedia(host, root, name) {
+  const machine = (state.rail && state.rail.sel !== "local" && state.rail.name) || host;
+  const token = ++state.media.token;
+  state.media.busy = true;
+  state.media.sel.clear();
+  state.media.peer = { host, label: machine };
+  state.media.root = root;
+  state.media.name = name;
+  state.media.items = [];
+  $("#mediaGrid").innerHTML = "";
+  $("#mediaEmpty").hidden = true;
+  $("#mediaWhere").textContent = `Scanning ${name || "all drives"} on ${machine}…`;
+  $("#mediaGrid").classList.add("scanning");
+  if (state.view !== "media") { setView("media", false); history.replaceState(null, "", "#media"); }
+  try {
+    const q = `/api/peer/media?host=${enc(host)}&root=${enc(root)}&kind=all&limit=${state.mediaLimit || 400}`;
+    const r = await api(q);
+    if (token !== state.media.token) return;
+    state.media.items = (r.items || []).map(it => ({ ...it, peer: r.host || "", base: r.base || "", srcHost: host }));
+    state.media.name = `${r.host || host} · ${r.rootName || name}`;
+    $("#mediaWhere").textContent = state.media.items.length
+      ? `${state.media.items.length} media items in ${state.media.name}`
+      : `No media found in ${state.media.name} — try another drive`;
+    renderMedia();
+  } catch (e) {
+    if (token !== state.media.token) return;
+    state.media.items = [];
+    $("#mediaWhere").textContent = `Could not scan ${name}: ${e.message}`;
+    renderMedia();
+    toast(e.message, true);
+  } finally {
+    if (token === state.media.token) {
+      state.media.busy = false;
+      $("#mediaGrid").classList.remove("scanning");
+    }
+  }
+}
+
+function peerItemHost(it) {
+  if (it.srcHost) return it.srcHost;
+  if (it.peer && /^\d{1,3}(\.\d{1,3}){3}$/.test(it.peer)) return it.peer;
+  const m = /^https?:\/\/([^:/]+)/.exec(it.base || "");
+  return m ? m[1] : (it.peer || "");
+}
+
+function peerMediaUrl(it, inline = true) {
+  if (it.base) {
+    return `/api/peer/file?host=${enc(peerItemHost(it))}&path=${enc(it.path)}` + (inline ? "&inline=1" : "&dl=1");
+  }
+  return fileUrl(it.path, inline);
+}
+
+function peerArtUrl(it) {
+  if (it.base) return `/api/peer/art?host=${enc(peerItemHost(it))}&path=${enc(it.path)}&v=${state.artV || 0}`;
+  return `/api/art?path=${enc(it.path)}&v=${state.artV || 0}`;
 }
 
 function mediaVisible() {
@@ -1138,11 +1284,12 @@ function mediaVisible() {
 function mediaUpdateSel() {
   const bar = $("#mediaSelBar");
   if (!bar) return;
-  const items = mediaVisible().slice(0, 400);
+  const local = state.media.items.filter(it => !it.base);
+  const items = mediaVisible().filter(it => !it.base).slice(0, 400);
   const sel = state.media.sel;
-  for (const p of [...sel]) if (!state.media.items.some(it => it.path === p)) sel.delete(p);
+  for (const p of [...sel]) if (!local.some(it => it.path === p)) sel.delete(p);
   const n = sel.size;
-  bar.hidden = !state.media.items.length;
+  bar.hidden = !local.length;
   $("#mediaSelCount").textContent = n ? `${n} selected` : "Tick files to select, or use Select all";
   const all = $("#mediaSelAll");
   all.checked = items.length > 0 && items.every(it => sel.has(it.path));
@@ -1163,6 +1310,7 @@ function mediaTogglePick(cb) {
 
 function mediaSelectAll(on) {
   for (const it of mediaVisible().slice(0, 400)) {
+    if (it.base) continue;
     if (on) state.media.sel.add(it.path); else state.media.sel.delete(it.path);
   }
   renderMedia();
@@ -1226,18 +1374,20 @@ function renderMedia() {
     const kind = MEDIA_ICON(ext);
     let body;
     if (kind === "photo") {
-      body = `<img class="m-art" src="${fileUrl(it.path)}" alt="" loading="lazy">`;
+      body = `<img class="m-art" src="${peerMediaUrl(it)}" alt="" loading="lazy">`;
     } else if (kind === "video") {
       body = `<div class="m-fallback">${svg("video", "i big")}</div><span class="m-play">${svg("play")}</span>`;
     } else {
       body = `<div class="m-fallback">${svg("audio", "i big")}</div>
-        <img class="m-art" loading="lazy" src="/api/art?path=${enc(it.path)}" alt=""
+        <img class="m-art" loading="lazy" src="${peerArtUrl(it)}" alt=""
              onerror="this.remove()">`;
     }
-    const picked = state.media.sel.has(it.path);
+    const picked = !it.base && state.media.sel.has(it.path);
+    const kindLabel = (kind === "photo" ? "Photo" : kind === "video" ? "Video" : "Audio") +
+      (it.base ? " · " + (it.peer || "other PC") : "");
     return `<div class="m-tile${picked ? " picked" : ""}" data-idx="${idx}" data-media="${esc(it.path)}" data-ext="${esc(ext)}">
-      ${body}<label class="m-check" title="Select"><input type="checkbox" data-mselect="${esc(it.path)}"${picked ? " checked" : ""}></label>
-      <span class="m-kind">${kind === "photo" ? "Photo" : kind === "video" ? "Video" : "Audio"}</span>
+      ${body}${it.base ? "" : `<label class="m-check" title="Select"><input type="checkbox" data-mselect="${esc(it.path)}"${picked ? " checked" : ""}></label>`}
+      <span class="m-kind">${esc(kindLabel)}</span>
       <span class="m-cap">${esc(it.name)}</span>
     </div>`;
   }).join("");
@@ -1247,6 +1397,80 @@ function MEDIA_ICON(ext) {
   if (KIND.img.has(ext)) return "photo";
   if (KIND.vid.has(ext)) return "video";
   return "audio";
+}
+
+async function scanAllMedia() {
+  const sources = (state.status?.sources || []).filter(s => s.exists);
+  if (!sources.length) { toast("Add a shared drive first", true); return; }
+  if (state.media.busy) return;
+  const token = ++state.media.token;
+  state.media.busy = true;
+  state.media.sel.clear();
+  state.media.peer = null;
+  $("#mediaGrid").innerHTML = "";
+  $("#mediaGrid").classList.add("scanning");
+  $("#mediaEmpty").hidden = true;
+  const limit = state.mediaLimit || 400;
+  const seen = new Set();
+  const merged = [];
+  let done = 0;
+  const failed = [];
+  for (const s of sources) {
+    $("#mediaWhere").textContent = `Scanning ${s.name} … ${done}/${sources.length} drives · ${merged.length} items`;
+    try {
+      const d = await api(`/api/media?root=${enc(s.path)}&kind=all&limit=${limit}`);
+      for (const it of d.items || []) {
+        if (!seen.has(it.path)) { seen.add(it.path); merged.push(it); }
+      }
+    } catch (e) { failed.push(s.name); }
+    done++;
+    if (token !== state.media.token) { state.media.busy = false; return; }
+  }
+  const peers = mediaPeerHosts();
+  const peerNames = [];
+  for (const p of peers) {
+    $("#mediaWhere").textContent = `Scanning ${p.name} … ${merged.length} items`;
+    try {
+      const r = await api(`/api/peer/media?host=${enc(p.host)}&kind=all&limit=${Math.min(limit, 200)}`);
+      const name = r.host || p.name;
+      for (const it of r.items || []) {
+        const key = (r.base || "") + "|" + it.path;
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push({ ...it, peer: name, base: r.base || "", srcHost: p.host });
+        }
+      }
+      peerNames.push(name);
+    } catch (e) { failed.push(p.name); }
+    if (token !== state.media.token) { state.media.busy = false; return; }
+  }
+  merged.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+  state.media.items = merged;
+  state.media.root = "";
+  state.media.name = "all drives" + (peerNames.length ? " + " + peerNames.join(", ") : "");
+  state.media.busy = false;
+  $("#mediaGrid").classList.remove("scanning");
+  renderMedia();
+  if (failed.length) toast("Could not scan: " + failed.join(", "), true);
+}
+
+function mediaPeerHosts() {
+  const st = state.status || {};
+  const self = String(st.host || "").toLowerCase();
+  const out = [];
+  const have = new Set();
+  for (const d of st.devices || []) {
+    if (String(d.name || "").toLowerCase() === self || !d.ip) continue;
+    have.add(d.ip);
+    out.push({ host: d.ip, name: d.name });
+  }
+  for (const h of (state.lan && state.lan.hosts) || []) {
+    if (h.this || !h.ip || have.has(h.ip)) continue;
+    if (!(h.ports || []).includes(8090)) continue;
+    have.add(h.ip);
+    out.push({ host: h.ip, name: h.hostname || h.ip });
+  }
+  return out;
 }
 
 async function deepScanMedia() {
@@ -1284,10 +1508,11 @@ function showPlayerItem(keepTimer = false) {
   if (!keepTimer) stopSlideshow();
   const ext = (it.ext || "").toLowerCase();
   const kind = mediaKindOf(ext);
-  const url = fileUrl(it.path);
+  const url = peerMediaUrl(it);
   $("#mpName").textContent = it.name;
-  $("#mpMeta").textContent = `${kind || "file"} · ${fmtBytes(it.size)} · ${fmtDate(it.mtime)}`;
-  $("#mpDownload").href = fileUrl(it.path, false);
+  $("#mpMeta").textContent = `${kind || "file"} · ${fmtBytes(it.size)} · ${fmtDate(it.mtime)}` +
+    (it.base ? ` · ${it.peer || "other PC"}` : "");
+  $("#mpDownload").href = peerMediaUrl(it, false);
   const stage = $("#mpStage");
   if (kind === "photo") {
     stage.innerHTML = `<img src="${url}" alt="${esc(it.name)}">`;
@@ -1296,9 +1521,9 @@ function showPlayerItem(keepTimer = false) {
       x-webkit-airplay="allow" x5-playsinline webkit-playsinline></video>`;
   } else {
     stage.innerHTML = `<div class="mp-audio">
-      <img id="mpArt" src="/api/art?path=${enc(it.path)}" alt="" onerror="this.classList.add('hidden')">
-      <audio src="${url}" controls autoplay></audio>
-      <button class="btn small" id="mpArtFind">Can’t find the cover? Search online</button>
+      <img id="mpArt" src="${peerArtUrl(it)}" alt="" onerror="this.classList.add('hidden')">
+      <audio src="${url}" controls autoplay preload="auto"></audio>
+      <button class="btn small" id="mpArtFind">Cover missing? Choose one</button>
     </div>`;
     const find = $("#mpArtFind");
     if (find) find.addEventListener("click", () => openArtSearch());
@@ -1310,6 +1535,7 @@ function showPlayerItem(keepTimer = false) {
   const base = it.name.replace(/\.[^.]+$/, "");
   state.player.query = base;
   setArtSearchQuery(base);
+  if (it.base) return;
   api("/api/art?meta=1&path=" + enc(it.path)).then(m => {
     const q = m.query || [m.artist, m.album || m.title].filter(Boolean).join(" ") || base;
     state.player.query = q;
@@ -1323,7 +1549,60 @@ function setArtSearchQuery(q) {
 }
 
 function openArtSearch() {
-  window.open($("#mpArtSearch").href, "_blank", "noopener");
+  const it = state.player.items[state.player.idx];
+  if (!it) return;
+  const dlg = $("#coverDialog");
+  $("#coverQuery").value = it.name.replace(/\.[^.]+$/, "");
+  $("#coverResults").innerHTML = "";
+  $("#coverUrl").value = "";
+  $("#coverHint").textContent = "Click a cover to save it in this PC's cover cache.";
+  dlg.showModal();
+  coverSearch();
+}
+
+async function coverSearch() {
+  const q = ($("#coverQuery").value || "").trim();
+  if (!q) return;
+  $("#coverHint").textContent = "Searching…";
+  $("#coverResults").innerHTML = "";
+  try {
+    const r = await api("/api/art/search?q=" + enc(q));
+    const res = r.results || [];
+    $("#coverHint").textContent = res.length
+      ? "Click a cover to save it in this PC's cover cache."
+      : "Nothing found — try different words, or paste an image link below.";
+    $("#coverResults").innerHTML = res.map(c =>
+      `<button class="cover-pick" data-cover-url="${esc(c.url)}" title="${esc((c.artist ? c.artist + " — " : "") + c.title)}">
+        <img src="${esc(c.url)}" alt="" loading="lazy">
+        <span>${esc(c.title || c.artist)}</span>
+        <i>${esc(c.artist)}</i>
+      </button>`).join("");
+  } catch (e) {
+    $("#coverHint").textContent = e.message;
+  }
+}
+
+async function saveCover(url) {
+  const it = state.player.items[state.player.idx];
+  if (!it || !url) return;
+  $("#coverHint").textContent = "Saving cover…";
+  try {
+    const peer = it.base ? peerItemHost(it) : "";
+    await api("/api/art/set", { path: it.path, url, peer });
+    const dlg = $("#coverDialog");
+    if (dlg.open) dlg.close();
+    toast("Cover saved in data\\artcache");
+    state.artV = Date.now();
+    const art = $("#mpArt");
+    if (art) {
+      art.classList.remove("hidden");
+      art.src = peerArtUrl(it);
+    }
+    renderMedia();
+  } catch (e) {
+    $("#coverHint").textContent = e.message;
+    toast(e.message, true);
+  }
 }
 
 function playerStep(delta) {
@@ -1425,6 +1704,7 @@ function renderLan() {
   $("#lanList").innerHTML = rows || `<p class="fine">No devices answered. Check the Wi-Fi / LAN, then scan again.</p>`;
   $("#lanHint").textContent = `Subnet ${d.subnet || "—"} · ${d.hosts.length} device(s) · scanned ${new Date(d.scanned * 1000).toLocaleTimeString()}`;
   if (state.status) renderPeer(state.status);
+  if (state.status) renderDevices(state.status);
 }
 
 /* ---------------------------------------------------------------- printers */
@@ -1691,6 +1971,10 @@ function renderPhoneRail(st) {
 }
 
 function renderDrivesView(st) {
+  if (state.rail.sel !== "local") {
+    renderPeerDrives(st);
+    return;
+  }
   const sources = st.sources || [];
   const cards = (st.disks || []).map(d => {
     const root = /^[A-Za-z]:$/.test(d.name) ? d.name + "\\" : d.name;
@@ -1747,6 +2031,47 @@ function renderDrivesView(st) {
   else loadCloud(st);
 }
 
+function renderPeerDrives(st) {
+  const r = state.rail;
+  if (r.busy) {
+    $("#driveCards").innerHTML = `<p class="fine">Reading shared folders from ${esc(r.name || r.host)}…</p>`;
+    $("#sourceList").innerHTML = "";
+    return;
+  }
+  if (r.error) {
+    $("#driveCards").innerHTML = `<p class="fine error">${esc(r.name || r.host)}: ${esc(r.error)}</p>`;
+    $("#sourceList").innerHTML = "";
+    return;
+  }
+  const roots = r.roots || [];
+  $("#driveCards").innerHTML = roots.map(s => {
+    const used = s.total ? 100 - Math.round(100 * s.free / s.total) : 0;
+    return `<article class="d-card" data-peeropen="${esc(r.host)}|${esc(s.path)}">
+      <div class="dc-top">
+        <span class="dc-name">${svg("folder")}<b>${esc(s.name)}</b></span>
+        <span class="dc-fs">${esc(r.name || r.host)}</span>
+      </div>
+      <span class="dc-path">${esc(s.path)}</span>
+      ${s.total ? `<div class="dc-bar"><i class="${used >= 90 ? "hot" : ""}" style="width:${used}%"></i></div>
+      <div class="dc-fine"><span>${fmtBytes(s.free)} free</span><span>${fmtBytes(s.total)} total · ${used}% used</span></div>`
+        : `<div class="dc-fine"><span>${esc(s.path)}</span><span>on ${esc(r.name || r.host)}</span></div>`}
+      <div class="dc-actions">
+        <button class="btn small btn-primary" data-peeropen="${esc(r.host)}|${esc(s.path)}">Browse</button>
+        <button class="btn small" data-peermedia="${esc(r.host)}|${esc(s.path)}|${esc(s.name)}">Media</button>
+      </div>
+    </article>`;
+  }).join("") || `<p class="fine">${esc(r.name || r.host)} shares no folders yet. Add them on that PC's Drives tab.</p>`;
+
+  $("#sourceList").innerHTML = roots.map(s =>
+    `<div class="source-row">
+      <span class="d-icon">${svg("folder")}</span>
+      <span class="sr-text"><b>${esc(s.name)}</b><i>${esc(s.path)} · on ${esc(r.name || r.host)}</i></span>
+      <span style="display:flex;gap:4px">
+        <button class="icon-btn small" data-peeropen="${esc(r.host)}|${esc(s.path)}" title="Open">${svg("chev-r")}</button>
+      </span>
+    </div>`).join("") || `<p class="fine">No folders on ${esc(r.name || r.host)}.</p>`;
+}
+
 async function loadCloud(st) {
   if (state.cloudLoading) return;
   state.cloudLoading = true;
@@ -1798,7 +2123,10 @@ function renderDevices(st) {
     </div>
     <span class="dev-meta">This PC · ${esc(primaryIp(st))}${selfMac ? " · <span>" + esc(selfMac) + "</span>" : ""} · ${esc(st.os)}</span>
     <div class="dev-actions">
-      <button class="btn small" data-browse-first>Browse drives</button>
+      ${selfMac ? `<button class="btn small" data-wake-mac="${esc(selfMac)}" title="Wake packet for this PC — useful if it sleeps again while the phone keeps trying">${svg("power")} Wake</button>` : ""}
+      <button class="btn small btn-primary" data-browse-first title="Open this PC's shared folders">${svg("folder")} Files</button>
+      <button class="btn small" data-hub-restart title="Restart the HomeNAS file engine on this PC">${svg("refresh")} Restart hub</button>
+      <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(st.host)}" title="Shut down this PC — the dashboard goes offline until you power it on">Shut down</button>
     </div>
   </article>`);
 
@@ -1810,11 +2138,29 @@ function renderDevices(st) {
       </div>
       <span class="dev-meta"><span>${esc(d.mac)}</span>${d.ip ? " · " + esc(d.ip) : ""}</span>
       <div class="dev-actions">
-        <button class="btn small btn-primary" data-wake="${esc(d.name)}">${svg("power")} Wake</button>
-        <button class="btn small" data-remote-files="${esc(d.name)}">${svg("folder")} Files</button>
+        <button class="btn small btn-primary" data-wake="${esc(d.name)}" title="Send a magic packet to ${esc(d.name)}">${svg("power")} Wake</button>
+        <button class="btn small" data-remote-files="${esc(d.name)}" title="Open ${esc(d.name)}'s files in a new tab">${svg("folder")} Files</button>
         ${d.online ? `
-          <button class="btn small" data-power="restart" data-host="${esc(d.name)}">Restart</button>
-          <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(d.name)}">Shut down</button>` : ""}
+          <button class="btn small" data-power="restart" data-host="${esc(d.name)}" title="Restart ${esc(d.name)} — this PC is not affected">Restart</button>
+          <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(d.name)}" title="Shut down ${esc(d.name)} — this PC is not affected">Shut down</button>` : ""}
+      </div>
+    </article>`);
+  });
+
+  lanComputers(st).forEach(h => {
+    const label = h.hostname || h.ip;
+    const hubOpen = (h.ports || []).includes(8090);
+    cards.push(`<article class="dev-card" title="Found on this LAN — these actions run on ${esc(h.ip)}">
+      <div class="dev-top">
+        <span class="dev-name">${svg("desktop")}<b>${esc(label)}</b></span>
+        <span class="state on">Online</span>
+      </div>
+      <span class="dev-meta"><span>${esc(h.ip)}</span> · found on LAN${h.vendor ? " · " + esc(h.vendor) : ""}</span>
+      <div class="dev-actions">
+        ${h.mac ? `<button class="btn small" data-wake-mac="${esc(h.mac)}" title="Send a magic packet to ${esc(label)}">${svg("power")} Wake</button>` : ""}
+        ${hubOpen ? `<button class="btn small" data-lan-files="${esc(h.ip)}" title="Open HomeNAS on ${esc(label)}">${svg("folder")} Files</button>` : ""}
+        <button class="btn small" data-power="restart" data-host="${esc(h.ip)}" title="Restart ${esc(h.ip)} — this PC is not affected">Restart</button>
+        <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(h.ip)}" title="Shut down ${esc(h.ip)} — this PC is not affected">Shut down</button>
       </div>
     </article>`);
   });
@@ -1830,12 +2176,32 @@ async function wakeDevice(name) {
   } catch (e) { toast(e.message, true); }
 }
 
+async function wakeMac(mac) {
+  try {
+    await api("/api/wake", { mac });
+    toast("Magic packet sent to " + mac);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function restartHub() {
+  try {
+    await api("/api/server/restart", {});
+    toast("File engine restarted");
+    await loadStatus(false);
+  } catch (e) { toast(e.message, true); }
+}
+
 function powerDevice(host, action) {
   const verb = action === "shutdown" ? "Shut down" : "Restart";
+  const st = state.status || {};
+  const selfHosts = [String(st.host || "").toLowerCase(), ...(st.ips || []).map(x => String(x).toLowerCase())];
+  const isSelf = selfHosts.includes(String(host || "").toLowerCase());
   askConfirm({
     title: `${verb} ${host}?`,
-    text: `${host} will ${action === "shutdown" ? "power off" : "restart"} in 10 seconds. Save your work on that PC first. ` +
-          `This uses Windows Remote Shutdown — the hub PC needs an administrator account on ${host}.`,
+    text: isSelf
+      ? `This shuts down the PC that runs HomeNAS (${host}) in 10 seconds. The dashboard, Files and the phone app go offline until you power it on again.`
+      : `${host} will ${action === "shutdown" ? "power off" : "restart"} in 10 seconds. Save your work on that PC first. ` +
+        `This uses Windows Remote Shutdown — the hub PC needs an administrator account on ${host}.`,
     ok: verb, danger: action === "shutdown",
   }).then(ok => {
     if (!ok) return;
@@ -2792,7 +3158,13 @@ function bindEvents() {
     if (rw) return wakeDevice(rw.dataset.railwake);
     if (e.target.closest("[data-railretry]")) return loadRailRoots();
     const rd = e.target.closest("[data-rpath]");
-    if (rd) return openRailDrive(rd.dataset.rhost, rd.dataset.rpath);
+    if (rd) {
+      const host = rd.dataset.rhost;
+      const path = rd.dataset.rpath;
+      const nm = rd.dataset.rname || path;
+      if (state.view === "media") return scanPeerMedia(host, path, nm);
+      return openPeerPath(host, path, nm);
+    }
     const d = e.target.closest("[data-drive]");
     if (!d) return;
     const st = state.status;
@@ -2838,7 +3210,7 @@ function bindEvents() {
 
   $("#crumbs").addEventListener("click", e => {
     const c = e.target.closest("[data-crumb]");
-    if (c) openPath(c.dataset.crumb);
+    if (c) navTo(c.dataset.crumb);
   });
 
   ["#fileList", "#fileGrid"].forEach(sel => {
@@ -2852,17 +3224,17 @@ function bindEvents() {
       if (dl) return;
       const open = e.target.closest("[data-open]");
       if (open) {
-        if (open.dataset.kind === "dir") return openPath(open.dataset.open);
+        if (open.dataset.kind === "dir") return navTo(open.dataset.open);
         const row = open.closest("[data-path]");
         const entry = state.entries.find(x => x.path === row.dataset.path);
-        if (entry) return preview(entry);
+        if (entry) return preview(entry, state.remote ? state.remote.host : "");
       }
       const row = e.target.closest("[data-path]");
       if (row && e.detail >= 2) {
-        if (row.dataset.dir === "1") openPath(row.dataset.path);
+        if (row.dataset.dir === "1") navTo(row.dataset.path);
         else {
           const entry = state.entries.find(x => x.path === row.dataset.path);
-          if (entry) preview(entry);
+          if (entry) preview(entry, state.remote ? state.remote.host : "");
         }
       }
     });
@@ -3008,7 +3380,12 @@ function bindEvents() {
   $("#mediaClearBtn").addEventListener("click", () => mediaSelectAll(false));
   $("#mediaDownloadBtn").addEventListener("click", mediaDownloadSelected);
   $("#mediaDeleteBtn").addEventListener("click", mediaDeleteSelected);
-  $("#mediaAddFolderBtn").addEventListener("click", () => openAddDialog());
+  $("#mediaAddFolderBtn").addEventListener("click", () => {
+    state.media.addScan = true;
+    openAddDialog();
+  });
+  const scanAllBtn = $("#scanAllBtn");
+  if (scanAllBtn) scanAllBtn.addEventListener("click", scanAllMedia);
   const deepBtn = $("#deepScanBtn");
   if (deepBtn) deepBtn.addEventListener("click", deepScanMedia);
 
@@ -3029,6 +3406,18 @@ function bindEvents() {
     $("#mpNext").addEventListener("click", () => playerStep(1));
     $("#mpPlay").addEventListener("click", toggleSlideshow);
     $("#mpArtSearch").addEventListener("click", e => { e.preventDefault(); openArtSearch(); });
+    const coverDlg = $("#coverDialog");
+    if (coverDlg) {
+      $("#coverSearchBtn").addEventListener("click", coverSearch);
+      $("#coverQuery").addEventListener("keydown", e => {
+        if (e.key === "Enter") { e.preventDefault(); coverSearch(); }
+      });
+      $("#coverResults").addEventListener("click", e => {
+        const b = e.target.closest("[data-cover-url]");
+        if (b) saveCover(b.dataset.coverUrl);
+      });
+      $("#coverUrlBtn").addEventListener("click", () => saveCover(($("#coverUrl").value || "").trim()));
+    }
     dlg.addEventListener("keydown", e => {
       if (e.key === "ArrowLeft") playerStep(-1);
       if (e.key === "ArrowRight") playerStep(1);
@@ -3110,6 +3499,10 @@ function bindEvents() {
   });
 
   $("#driveCards").addEventListener("click", async e => {
+    const po = e.target.closest("[data-peeropen]");
+    if (po) { const [h, p] = po.dataset.peeropen.split("|"); return openPeerPath(h, p); }
+    const pm = e.target.closest("[data-peermedia]");
+    if (pm) { const [h, p, n] = pm.dataset.peermedia.split("|"); return scanPeerMedia(h, p, n); }
     const b = e.target.closest("[data-browse]");
     if (b) return openPath(b.dataset.browse);
     const a = e.target.closest("[data-addsource]");
@@ -3118,8 +3511,8 @@ function bindEvents() {
     if (c) return openPath(c.dataset.cardOpen);
   });
   $("#sourceList").addEventListener("click", async e => {
-    const ph = e.target.closest("[data-phoneopen]");
-    if (ph) return openPath(ph.dataset.phoneopen);
+    const po = e.target.closest("[data-peeropen]");
+    if (po) { const [h, p] = po.dataset.peeropen.split("|"); return openPeerPath(h, p); }
     const b = e.target.closest("[data-browse]");
     if (b) return openPath(b.dataset.browse);
     const r = e.target.closest("[data-removesource]");
@@ -3159,6 +3552,18 @@ function bindEvents() {
     try {
       await addSource(path, name || "", true);
       $("#addDialog").close();
+      if (state.media.addScan) {
+        state.media.addScan = false;
+        setView("media", false);
+        fillMediaRoots(state.status);
+        const sel = $("#mediaRootSel");
+        const key = s => norm(s).replace(/\//g, "\\");
+        const opt = [...sel.options].find(o => key(o.value) === key(path));
+        if (opt) sel.value = opt.value;
+        state.media.sel.clear();
+        switchMediaRoot();
+        toast("Folder shared — scanning it for media");
+      }
     } catch (err) { $("#addError").textContent = err.message; }
   });
 
@@ -3195,6 +3600,10 @@ function bindEvents() {
   $("#deviceCards").addEventListener("click", async e => {
     const w = e.target.closest("[data-wake]");
     if (w) return wakeDevice(w.dataset.wake);
+    const wm = e.target.closest("[data-wake-mac]");
+    if (wm) return wakeMac(wm.dataset.wakeMac);
+    const lf = e.target.closest("[data-lan-files]");
+    if (lf) { window.open(`http://${lf.dataset.lanFiles}:8090/#files`, "_blank", "noopener"); return; }
     const b = e.target.closest("[data-browse-first]");
     if (b) {
       const first = (state.status?.sources || []).find(s => s.exists);
@@ -3209,6 +3618,7 @@ function bindEvents() {
     }
     const rf = e.target.closest("[data-remote-files]");
     if (rf) return openRemoteFiles(rf.dataset.remoteFiles);
+    if (e.target.closest("[data-hub-restart]")) return restartHub();
     const pw = e.target.closest("[data-power]");
     if (pw) return powerDevice(pw.dataset.host, pw.dataset.power);
     const card = e.target.closest(".dev-card[data-machine]");
@@ -3295,13 +3705,7 @@ function bindEvents() {
     } catch (err) { $("#devError").textContent = err.message; }
   });
 
-  $("#restartBtn").addEventListener("click", async () => {
-    try {
-      await api("/api/server/restart", {});
-      toast("File engine restarted");
-      await loadStatus(false);
-    } catch (e) { toast(e.message, true); }
-  });
+  $("#restartBtn").addEventListener("click", restartHub);
 
   $$("[data-close]").forEach(b => b.addEventListener("click", () => b.closest("dialog").close()));
   $("#previewDialog").addEventListener("click", e => {

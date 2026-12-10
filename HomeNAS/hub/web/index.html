@@ -66,7 +66,7 @@
 <header class="topbar">
   <div class="brand">
     <span class="logo"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3v8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span>
-    <div class="brand-text"><b>HomeNAS</b><span class="chip" id="brandVer">v2.7</span></div>
+    <div class="brand-text"><b>HomeNAS</b><span class="chip" id="brandVer">v3.1</span></div>
   </div>
 
   <nav class="tabs" id="tabs">
@@ -347,6 +347,7 @@
             <button class="chip" data-kind="audio">Audio</button>
           </div>
           <button class="btn small" id="scanBtn"><svg class="i"><use href="#i-refresh"/></svg> Scan current drive</button>
+          <button class="btn small" id="scanAllBtn" title="Scan every shared drive and merge the results"><svg class="i"><use href="#i-hdd"/></svg> Scan all drives</button>
           <button class="btn small" id="deepScanBtn" title="Scan up to 1500 items from the whole drive">Deep scan</button>
           <button class="btn small" id="mediaAddFolderBtn"><svg class="i"><use href="#i-plus"/></svg> Add folder</button>
         </div>
@@ -711,6 +712,24 @@
     <button class="btn small" id="mpPlay"><svg class="i"><use href="#i-play"/></svg> Slideshow</button>
     <button class="btn small" id="mpNext">Next <svg class="i"><use href="#i-chev-r"/></svg></button>
     <span class="fine" id="mpPos"></span>
+  </div>
+</dialog>
+
+<dialog id="coverDialog" class="modal cover-modal">
+  <div class="modal-head">
+    <div class="pv-title"><b>Choose a cover</b><span class="fine" id="coverHint">Click a cover to save it in this PC's cover cache.</span></div>
+    <div class="modal-actions"><button class="icon-btn" data-close title="Close"><svg class="i"><use href="#i-x"/></svg></button></div>
+  </div>
+  <div class="cover-body">
+    <div class="cover-search">
+      <input id="coverQuery" type="text" placeholder="Song, album or artist">
+      <button class="btn small btn-primary" id="coverSearchBtn">Search</button>
+    </div>
+    <div class="cover-grid" id="coverResults"></div>
+    <div class="cover-url">
+      <input id="coverUrl" type="text" placeholder="…or paste a JPEG / PNG image link">
+      <button class="btn small" id="coverUrlBtn">Use this link</button>
+    </div>
   </div>
 </dialog>
 

@@ -26,6 +26,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -38,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.7"
+VERSION = "3.1"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -849,10 +850,12 @@ def transfer_entries(paths, dest, move=False):
 
 
 MEDIA_EXT = {
-    "photo": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".avif"},
-    "video": {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"},
+    "photo": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".avif",
+              ".tif", ".tiff", ".jfif"},
+    "video": {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v", ".mpg", ".mpeg",
+              ".wmv", ".flv", ".3gp", ".m2ts", ".mts", ".ts", ".vob"},
     "audio": {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus",
-              ".wma", ".aiff", ".ape"},
+              ".wma", ".aiff", ".ape", ".m4b", ".amr", ".mid", ".midi", ".aif"},
 }
 
 SCAN_SKIP = {"windows", "appdata", "program files", "program files (x86)",
@@ -2154,10 +2157,13 @@ def remote_power(host, action="shutdown", force=False):
         raise ValueError("unknown power action")
     if not IS_WIN:
         return {"ok": False, "error": "Remote power control from the hub needs Windows."}
+    me = {host_name().lower(), "localhost", "127.0.0.1"} | {ip.lower() for ip in local_ips()}
+    is_self = host.lower() in me
     if action == "abort":
-        args = ["shutdown.exe", "/a", "/m", "\\\\" + host]
+        args = ["shutdown.exe", "/a"] + ([] if is_self else ["/m", "\\\\" + host])
     else:
-        args = ["shutdown.exe", "/m", "\\\\" + host, "/s" if action == "shutdown" else "/r",
+        args = ["shutdown.exe"] + ([] if is_self else ["/m", "\\\\" + host]) + \
+               ["/s" if action == "shutdown" else "/r",
                 "/t", "10", "/c", "HomeNAS: %s requested" % action]
         if force:
             args.append("/f")
@@ -2472,6 +2478,63 @@ def peer_browse(host, path):
                       + urllib.parse.quote(path or "", safe=""))
 
 
+def peer_media(host, root="", kind="all", limit=400):
+    if _peer_is_self(host):
+        items = scan_media(root, kind, limit=limit)
+        return {"ok": True, "host": host_name(), "rootName": root,
+                "base": "", "items": items}
+    base = _peer_base(host)
+    st = _peer_json(base + "/api/status", timeout=6)
+    sources = [s for s in (st.get("sources") or []) if s.get("exists")]
+    if root:
+        key = norm_path(root).lower()
+        sources = [s for s in sources if norm_path(s.get("path") or "").lower() == key] or sources
+    if not sources:
+        raise ValueError("that PC shares no folders yet")
+    per = max(1, int(limit) // len(sources))
+    items = []
+    seen = set()
+    for s in sources:
+        q = "/api/media?root=%s&kind=%s&limit=%d" % (
+            urllib.parse.quote(s.get("path") or "", safe=""), kind, per)
+        try:
+            r = _peer_json(base + q, timeout=15)
+        except Exception:
+            continue
+        for it in r.get("items") or []:
+            p = str(it.get("path") or "")
+            if not p or p in seen:
+                continue
+            seen.add(p)
+            it = dict(it)
+            it["base"] = base
+            it["peer"] = st.get("host") or host
+            items.append(it)
+    items.sort(key=lambda e: e.get("mtime") or 0, reverse=True)
+    root_name = sources[0].get("name") if len(sources) == 1 else "all drives"
+    return {"ok": True, "host": st.get("host") or host, "rootName": root_name,
+            "base": base, "items": items[:int(limit)]}
+
+
+def peer_art(host, path):
+    if _peer_is_self(host):
+        art = album_art(path)
+        if not art:
+            raise FileNotFoundError("no album art")
+        return art
+    url = _peer_base(host) + "/api/art?path=" + urllib.parse.quote(path or "", safe="")
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            return r.read(), r.headers.get("Content-Type") or "image/jpeg"
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    except urllib.error.URLError:
+        pass
+    # Older peers have no /api/art — read the ID3 tag or ask iTunes, then cache here.
+    return peer_art_cached(host, path)
+
+
 def _join_remote(parent, name):
     parent = parent or ""
     if not parent:
@@ -2742,7 +2805,7 @@ def peer_upload(host, dest_dir, name, reader, length):
 # ---------------------------------------------------------------- album art
 
 ART_DIR = DATA / "artcache"
-_ART_MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png"}
+_ART_MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 
 
 def _syncsafe(b):
@@ -2897,6 +2960,165 @@ def art_meta(path):
     return {"artist": tags["artist"], "album": tags["album"], "title": tags["title"],
             "query": " ".join(x for x in (tags["artist"], tags["album"], tags["title"]) if x).strip()
                      or _guess_query(os.path.basename(real))}
+
+
+def _art_cache_key(real):
+    st = os.stat(real)
+    return hashlib.sha1(("%s|%d|%d" % (os.path.normcase(real), st.st_size,
+                                       int(st.st_mtime))).encode()).hexdigest()
+
+
+def _fetch_image(url, limit=6000000):
+    if not re.match(r"^https?://", url or "", re.I):
+        raise ValueError("image URL must start with http:// or https://")
+    req = urllib.request.Request(url, headers={"User-Agent": "HomeNAS/3.1"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        blob = r.read(limit + 1)
+    if not blob or len(blob) > limit:
+        raise ValueError("that image is empty or larger than 6 MB")
+    if ctype not in _ART_MIME_EXT:
+        if blob[:3] == b"\xff\xd8\xff":
+            ctype = "image/jpeg"
+        elif blob[:8] == b"\x89PNG\r\n\x1a\n":
+            ctype = "image/png"
+        elif blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+            ctype = "image/webp"
+        else:
+            raise ValueError("that link is not a JPEG, PNG or WebP image")
+    return blob, ctype
+
+
+def _write_art(key, blob, ctype, meta_extra):
+    ART_DIR.mkdir(parents=True, exist_ok=True)
+    for old in ART_DIR.glob(key + ".*"):
+        if old.suffix != ".json":
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    name = key + _ART_MIME_EXT[ctype]
+    (ART_DIR / name).write_bytes(blob)
+    meta = {"file": name, "mime": ctype, "searched": True}
+    meta.update(meta_extra or {})
+    (ART_DIR / (key + ".json")).write_text(json.dumps(meta), encoding="utf-8")
+    return name
+
+
+def set_album_art(path, url):
+    real = inside_roots(path)
+    if not real or not os.path.isfile(real):
+        raise ValueError("track not found in shared folders")
+    blob, ctype = _fetch_image(url)
+    tags, _ = id3_tags(real)
+    name = _write_art(_art_cache_key(real), blob, ctype, {
+        "artist": tags["artist"], "album": tags["album"], "title": tags["title"],
+        "source": "chosen"})
+    return {"ok": True, "file": name, "mime": ctype, "bytes": len(blob)}
+
+
+def _peer_art_key(host, path):
+    return hashlib.sha1(("peer|%s|%s" % (host, os.path.normcase(path or ""))).encode()).hexdigest()
+
+
+def set_peer_art(host, path, url):
+    _peer_base(host)
+    if not (path or "").strip():
+        raise ValueError("no track path")
+    blob, ctype = _fetch_image(url)
+    name = _write_art(_peer_art_key(host, path), blob, ctype, {
+        "source": "chosen-peer", "peer": host, "path": path})
+    return {"ok": True, "file": name, "mime": ctype, "bytes": len(blob)}
+
+
+def search_album_art(query):
+    query = (query or "").strip()
+    if not query:
+        raise ValueError("type a song or album name to search")
+    url = "https://itunes.apple.com/search?term=%s&entity=album&limit=8" % urllib.parse.quote(query)
+    with urllib.request.urlopen(url, timeout=8) as r:
+        data = json.load(r)
+    out = []
+    for it in data.get("results") or []:
+        art = it.get("artworkUrl100") or ""
+        if not art:
+            continue
+        out.append({"title": it.get("collectionName") or "",
+                    "artist": it.get("artistName") or "",
+                    "url": art.replace("100x100bb", "600x600bb")})
+    return out
+
+
+def peer_art_cached(host, path):
+    """Cover for a track on another HomeNAS PC, cached locally in data/artcache."""
+    base = _peer_base(host)
+    key = _peer_art_key(host, path)
+    ART_DIR.mkdir(parents=True, exist_ok=True)
+    meta_file = ART_DIR / (key + ".json")
+    meta = None
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            meta = None
+    if meta is not None:
+        if meta.get("file") and (ART_DIR / meta["file"]).is_file():
+            return (ART_DIR / meta["file"]).read_bytes(), (meta.get("mime") or "image/jpeg")
+        raise FileNotFoundError("no album art")
+    url = base + "/api/fs/file?path=" + urllib.parse.quote(path or "", safe="")
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(suffix=os.path.splitext(path or "")[1] or ".mp3")
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(url, timeout=25) as r:
+            left = 64 * 1024 * 1024
+            while left > 0:
+                chunk = r.read(262144)
+                if not chunk:
+                    break
+                out.write(chunk)
+                left -= len(chunk)
+        tags, embedded = id3_tags(tmp)
+        blob = None
+        mime = "image/jpeg"
+        if embedded:
+            mime, blob = embedded
+        else:
+            term = ("%s %s" % (tags["artist"], tags["album"])).strip() if tags["album"] else \
+                   ("%s %s" % (tags["artist"], tags["title"])).strip()
+            if not term:
+                term = _guess_query(os.path.basename(path or ""))
+            try:
+                q = urllib.parse.quote(term)
+                with urllib.request.urlopen(
+                        "https://itunes.apple.com/search?term=%s&entity=album&limit=1" % q,
+                        timeout=6) as r:
+                    data = json.load(r)
+                res = data.get("results") or []
+                art_url = res[0].get("artworkUrl100") if res else ""
+                if art_url:
+                    art_url = art_url.replace("100x100bb", "600x600bb")
+                    with urllib.request.urlopen(art_url, timeout=8) as r:
+                        blob = r.read(4000000)
+            except Exception:
+                blob = None
+        if not blob:
+            meta_file.write_text(json.dumps({"file": "", "searched": True}), encoding="utf-8")
+            raise FileNotFoundError("no album art")
+        if mime not in _ART_MIME_EXT:
+            mime = "image/png" if blob[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+        name = key + _ART_MIME_EXT[mime]
+        (ART_DIR / name).write_bytes(blob)
+        meta_file.write_text(json.dumps({
+            "file": name, "mime": mime, "searched": True, "source": "peer",
+            "artist": tags["artist"], "album": tags["album"], "title": tags["title"],
+        }), encoding="utf-8")
+        return blob, mime
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- install
@@ -3139,6 +3361,26 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj), "application/json; charset=utf-8")
 
+    def _serve_art(self, data, ctype):
+        etag = '"' + hashlib.sha1(data).hexdigest() + '"'
+        cache = "private, max-age=0, must-revalidate"
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
+
     def _body(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -3266,6 +3508,7 @@ class Handler(BaseHTTPRequestHandler):
         host = (q.get("host") or [""])[0]
         fpath = (q.get("path") or [""])[0]
         inline = (q.get("inline") or ["0"])[0] == "1"
+        dl = (q.get("dl") or ["0"])[0] == "1"
         if _peer_is_self(host):
             self._serve_file()
             return
@@ -3285,6 +3528,10 @@ class Handler(BaseHTTPRequestHandler):
                 v = resp.getheader(h)
                 if v:
                     self.send_header(h, v)
+            if dl:
+                name = os.path.basename((fpath or "").replace("\\", "/")) or "download"
+                self.send_header("Content-Disposition",
+                                 'attachment; filename="%s"' % re.sub(r'["\r\n]', "_", name))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
@@ -3482,6 +3729,39 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": False, "error": str(e)}, 404)
                 except Exception as e:
                     self._json({"ok": False, "error": "peer: %s" % e}, 502)
+            elif path == "/api/peer/media":
+                q = self._query()
+                try:
+                    limit = int((q.get("limit") or ["400"])[0])
+                except ValueError:
+                    limit = 400
+                limit = max(1, min(1500, limit))
+                try:
+                    self._json(peer_media((q.get("host") or [""])[0],
+                                          (q.get("root") or [""])[0],
+                                          (q.get("kind") or ["all"])[0],
+                                          limit))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except PermissionError as e:
+                    self._json({"ok": False, "error": str(e)}, 403)
+                except Exception as e:
+                    self._json({"ok": False, "error": "peer: %s" % e}, 502)
+            elif path == "/api/peer/art":
+                q = self._query()
+                try:
+                    data, ctype = peer_art((q.get("host") or [""])[0],
+                                           (q.get("path") or [""])[0])
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                    return
+                except FileNotFoundError:
+                    self._json({"ok": False, "error": "no album art"}, 404)
+                    return
+                except Exception as e:
+                    self._json({"ok": False, "error": "peer: %s" % e}, 502)
+                    return
+                self._serve_art(data, ctype)
             elif path == "/api/peer/file":
                 self._peer_serve_file()
             elif path == "/api/peer/text":
@@ -3513,6 +3793,17 @@ class Handler(BaseHTTPRequestHandler):
                         left -= len(chunk)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+            elif path == "/api/art/search":
+                q = self._query()
+                try:
+                    results = search_album_art((q.get("q") or [""])[0])
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                    return
+                except Exception as e:
+                    self._json({"ok": False, "error": "cover search failed: %s" % e}, 502)
+                    return
+                self._json({"ok": True, "results": results})
             elif path == "/api/art":
                 q = self._query()
                 p = (q.get("path") or [""])[0]
@@ -3523,8 +3814,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not art:
                         self._json({"ok": False, "error": "no album art"}, 404)
                     else:
-                        self._send(200, art[0], art[1],
-                                   {"Cache-Control": "private, max-age=86400"})
+                        self._serve_art(art[0], art[1])
             elif path == "/api/fs/list":
                 q = self._query()
                 self._json(fs_list((q.get("path") or [""])[0]))
@@ -3728,6 +4018,19 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, "message": "%s opened on %s" % (label, host_name())})
                 except ValueError as e:
                     self._json({"ok": False, "error": str(e)}, 400)
+            elif path == "/api/art/set":
+                try:
+                    peer = str(data.get("peer") or "").strip()
+                    if peer:
+                        self._json(set_peer_art(peer, str(data.get("path") or ""),
+                                                str(data.get("url") or "")))
+                    else:
+                        self._json(set_album_art(str(data.get("path") or ""),
+                                                 str(data.get("url") or "")))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    self._json({"ok": False, "error": "could not save that cover: %s" % e}, 502)
             elif path == "/api/remote/power":
                 try:
                     r = remote_power(str(data.get("host") or ""),
@@ -3824,6 +4127,12 @@ class Handler(BaseHTTPRequestHandler):
                         self._json({"ok": False, "error": "no devices in devices.ini"}, 400)
                         return
                     targets = rows
+                elif data.get("mac"):
+                    mac = str(data.get("mac") or "").strip()
+                    if not re.sub(r"[^0-9A-Fa-f]", "", mac) or len(re.sub(r"[^0-9A-Fa-f]", "", mac)) != 12:
+                        self._json({"ok": False, "error": "invalid MAC address"}, 400)
+                        return
+                    targets = [{"name": mac, "mac": mac}]
                 else:
                     target = str(data.get("name") or "").strip().lower()
                     targets = [d for d in rows if d["name"].lower() == target]
