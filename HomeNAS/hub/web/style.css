@@ -1090,3 +1090,13 @@ html[data-theme="light"] .cmd-tree .cmd-node:hover { background: rgba(10, 30, 45
   .cmd-list { max-height: 44vh; }
   .cmd-tree { max-height: 44vh; width: 150px; }
 }
+
+/* media selection */
+.media-selbar { display: flex; align-items: center; gap: 10px; margin: 6px 0 12px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+.media-selbar .spacer { flex: 1; }
+.media-selall { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.media-selbar input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent-2); }
+.m-tile { position: relative; }
+.m-check { position: absolute; top: 8px; left: 8px; z-index: 3; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: rgba(0,0,0,.5); }
+.m-check input { width: 14px; height: 14px; accent-color: var(--accent-2); cursor: pointer; margin: 0; }
+.m-tile.picked { outline: 2px solid var(--accent-2); outline-offset: -2px; }

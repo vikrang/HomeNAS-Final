@@ -1,4 +1,4 @@
 {
- "version": "2.6",
- "notes": "Phone folders listed in the Drives rail; offline phones retried; friendlier phone errors."
+ "version": "2.7",
+ "notes": "Media center: Add folder button, select/clear/download/delete, music auto-detected in scans."
 }

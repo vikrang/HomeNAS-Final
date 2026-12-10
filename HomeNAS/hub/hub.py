@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.6"
+VERSION = "2.7"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -851,7 +851,8 @@ def transfer_entries(paths, dest, move=False):
 MEDIA_EXT = {
     "photo": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".avif"},
     "video": {".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v"},
-    "audio": {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus"},
+    "audio": {".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus",
+              ".wma", ".aiff", ".ape"},
 }
 
 SCAN_SKIP = {"windows", "appdata", "program files", "program files (x86)",
@@ -873,10 +874,12 @@ def _skip_dir(name, full):
             or low.startswith(("drawable", "mipmap")) or os.path.islink(full))
 
 
-def _walk_media(scan_dir, exts, found, seen_names, seen_paths, limit, deadline):
+def _walk_media(scan_dir, buckets, caps, seen_names, seen_paths, deadline):
+    def full():
+        return all(len(buckets[k]) >= caps[k] for k in caps)
     base_depth = scan_dir.rstrip("\\/").count(os.sep)
     for dirpath, dirnames, filenames in os.walk(scan_dir):
-        if len(found) >= limit or time.time() > deadline:
+        if full() or time.time() > deadline:
             return
         rel_depth = dirpath.count(os.sep) - base_depth
         if rel_depth >= 6:
@@ -885,18 +888,21 @@ def _walk_media(scan_dir, exts, found, seen_names, seen_paths, limit, deadline):
             dirnames[:] = [d for d in dirnames
                            if not _skip_dir(d, os.path.join(dirpath, d))]
         for fn in filenames:
+            if full():
+                return
             ext = os.path.splitext(fn)[1].lower()
-            if ext not in exts:
+            kind = next((k for k, exts in MEDIA_EXT.items() if ext in exts), None)
+            if kind is None or kind not in caps or len(buckets[kind]) >= caps[kind]:
                 continue
-            full = os.path.join(dirpath, fn)
-            key = os.path.normcase(full)
+            full_path = os.path.join(dirpath, fn)
+            key = os.path.normcase(full_path)
             if key in seen_paths:
                 continue
             try:
-                st = os.stat(full)
+                st = os.stat(full_path)
             except OSError:
                 continue
-            if ext in MEDIA_EXT["photo"]:
+            if kind == "photo":
                 if st.st_size < MIN_PHOTO_BYTES or SKIP_PHOTO_NAME.match(fn):
                     continue
             sig = (fn.lower(), st.st_size)
@@ -904,10 +910,8 @@ def _walk_media(scan_dir, exts, found, seen_names, seen_paths, limit, deadline):
                 continue
             seen_paths.add(key)
             seen_names.add(sig)
-            found.append({"name": fn, "path": full, "size": st.st_size,
-                          "mtime": int(st.st_mtime), "ext": ext.lstrip(".")})
-            if len(found) >= limit:
-                return
+            buckets[kind].append({"name": fn, "path": full_path, "size": st.st_size,
+                                  "mtime": int(st.st_mtime), "ext": ext.lstrip(".")})
 
 
 def _media_home_dirs(real, deadline):
@@ -935,18 +939,27 @@ def scan_media(root, kind="all", limit=400, budget=12.0):
     kinds = ["photo", "video", "audio"] if kind == "all" else [kind]
     if any(k not in MEDIA_EXT for k in kinds):
         raise ValueError("unknown media kind")
-    exts = set().union(*(MEDIA_EXT[k] for k in kinds))
+    if kind == "all":
+        caps = {"photo": max(1, int(limit * 0.6)),
+                "video": max(1, int(limit * 0.2))}
+        caps["audio"] = max(1, limit - caps["photo"] - caps["video"])
+    else:
+        caps = {kind: max(1, limit)}
     started = time.time()
     deadline = started + budget
-    found, seen_names, seen_paths = [], set(), set()
+    buckets = {k: [] for k in caps}
+    seen_names, seen_paths = set(), set()
     for home in _media_home_dirs(real, started + budget / 3):
-        _walk_media(home, exts, found, seen_names, seen_paths, limit, deadline)
-        if len(found) >= limit or time.time() > deadline:
+        _walk_media(home, buckets, caps, seen_names, seen_paths, deadline)
+        if time.time() > deadline:
             break
-    if len(found) < limit and time.time() < deadline:
-        _walk_media(real, exts, found, seen_names, seen_paths, limit, deadline)
+    if time.time() < deadline:
+        _walk_media(real, buckets, caps, seen_names, seen_paths, deadline)
+    found = [e for k in buckets for e in buckets[k]]
     found.sort(key=lambda e: e["mtime"], reverse=True)
     return found
+
+
 
 
 PAIR_FILE = DATA / "pairings.json"

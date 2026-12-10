@@ -16,7 +16,7 @@ const state = {
   dir: 1,
   layout: localStorage.getItem("hn.layout") || "list",
   search: "",
-  media: { items: [], kind: "all", root: "", name: "", busy: false, token: 0, pending: null, limit: 400 },
+  media: { items: [], kind: "all", root: "", name: "", busy: false, token: 0, pending: null, limit: 400, sel: new Set() },
   mediaLimit: 400,
   player: { items: [], idx: -1, timer: null, query: "" },
   lan: null,
@@ -44,7 +44,7 @@ const ICON = {
 const KIND = {
   img: new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "avif", "svg"]),
   vid: new Set(["mp4", "webm", "mkv", "mov", "avi", "m4v"]),
-  aud: new Set(["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"]),
+  aud: new Set(["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma", "aiff", "ape"]),
   pdf: new Set(["pdf"]),
   arc: new Set(["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"]),
   txt: new Set(["txt", "md", "log", "ini", "cfg", "conf", "csv", "rtf"]),
@@ -1073,6 +1073,7 @@ async function runMediaScan(meta) {
   state.media.root = meta.root;
   state.media.name = meta.name || meta.root;
   state.media.items = [];
+  state.media.sel.clear();
   $("#mediaGrid").innerHTML = "";
   $("#mediaEmpty").hidden = true;
   $("#mediaWhere").textContent = `Scanning ${state.media.name}…`;
@@ -1120,6 +1121,7 @@ function switchMediaRoot() {
   if (!meta.root) { toast("Add a shared drive first", true); return; }
   state.media.token++;
   state.media.items = [];
+  state.media.sel.clear();
   state.media.root = meta.root;
   state.media.name = meta.name;
   $("#mediaGrid").innerHTML = "";
@@ -1133,12 +1135,83 @@ function mediaVisible() {
     state.media.kind === "all" || mediaKindOf((it.ext || "").toLowerCase()) === state.media.kind);
 }
 
+function mediaUpdateSel() {
+  const bar = $("#mediaSelBar");
+  if (!bar) return;
+  const items = mediaVisible().slice(0, 400);
+  const sel = state.media.sel;
+  for (const p of [...sel]) if (!state.media.items.some(it => it.path === p)) sel.delete(p);
+  const n = sel.size;
+  bar.hidden = !state.media.items.length;
+  $("#mediaSelCount").textContent = n ? `${n} selected` : "Tick files to select, or use Select all";
+  const all = $("#mediaSelAll");
+  all.checked = items.length > 0 && items.every(it => sel.has(it.path));
+  all.indeterminate = n > 0 && !all.checked;
+  $("#mediaDownloadBtn").disabled = !n;
+  $("#mediaDeleteBtn").disabled = !n;
+  $("#mediaClearBtn").disabled = !n;
+}
+
+function mediaTogglePick(cb) {
+  const on = cb.checked;
+  const path = cb.dataset.mselect;
+  if (on) state.media.sel.add(path); else state.media.sel.delete(path);
+  const tile = cb.closest(".m-tile");
+  if (tile) tile.classList.toggle("picked", on);
+  mediaUpdateSel();
+}
+
+function mediaSelectAll(on) {
+  for (const it of mediaVisible().slice(0, 400)) {
+    if (on) state.media.sel.add(it.path); else state.media.sel.delete(it.path);
+  }
+  renderMedia();
+}
+
+async function mediaDownloadSelected() {
+  const picks = state.media.items.filter(it => state.media.sel.has(it.path));
+  if (!picks.length) return;
+  toast(`Downloading ${picks.length} file${picks.length === 1 ? "" : "s"}…`);
+  for (const it of picks) {
+    const a = document.createElement("a");
+    a.href = fileUrl(it.path, false);
+    a.download = it.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    await new Promise(r => setTimeout(r, 350));
+  }
+}
+
+async function mediaDeleteSelected() {
+  const picks = state.media.items.filter(it => state.media.sel.has(it.path));
+  if (!picks.length) return;
+  const ok = await askConfirm({
+    title: `Delete ${picks.length} file${picks.length === 1 ? "" : "s"}?`,
+    text: "They are removed from disk permanently. This cannot be undone.",
+    ok: "Delete",
+  });
+  if (!ok) return;
+  let done = 0, fails = [];
+  for (const it of picks) {
+    try {
+      await api("/api/fs/delete", { path: it.path });
+      done++;
+      state.media.sel.delete(it.path);
+      state.media.items = state.media.items.filter(x => x.path !== it.path);
+    } catch (e) { fails.push(it.name); }
+  }
+  renderMedia();
+  toast(`Deleted ${done} file${done === 1 ? "" : "s"}` +
+    (fails.length ? ` · ${fails.length} failed` : ""), fails.length > 0);
+}
+
 function renderMedia() {
   const items = mediaVisible();
   $("#mediaEmpty").hidden = items.length > 0;
   if (items.length) {
-    $("#mediaWhere").textContent = items.length > 240
-      ? `${items.length} media items in ${state.media.name} · showing first 240`
+    $("#mediaWhere").textContent = items.length > 400
+      ? `${items.length} media items in ${state.media.name} · showing first 400`
       : `${items.length} media items in ${state.media.name}`;
   }
   if (!items.length) {
@@ -1148,7 +1221,7 @@ function renderMedia() {
       $("#mediaEmptyText").textContent = `${state.media.name} returned no ${label}. Pick another drive above and scan again.`;
     }
   }
-  $("#mediaGrid").innerHTML = items.slice(0, 240).map((it, idx) => {
+  $("#mediaGrid").innerHTML = items.slice(0, 400).map((it, idx) => {
     const ext = (it.ext || "").toLowerCase();
     const kind = MEDIA_ICON(ext);
     let body;
@@ -1161,11 +1234,14 @@ function renderMedia() {
         <img class="m-art" loading="lazy" src="/api/art?path=${enc(it.path)}" alt=""
              onerror="this.remove()">`;
     }
-    return `<div class="m-tile" data-idx="${idx}" data-media="${esc(it.path)}" data-ext="${esc(ext)}">
-      ${body}<span class="m-kind">${kind === "photo" ? "Photo" : kind === "video" ? "Video" : "Audio"}</span>
+    const picked = state.media.sel.has(it.path);
+    return `<div class="m-tile${picked ? " picked" : ""}" data-idx="${idx}" data-media="${esc(it.path)}" data-ext="${esc(ext)}">
+      ${body}<label class="m-check" title="Select"><input type="checkbox" data-mselect="${esc(it.path)}"${picked ? " checked" : ""}></label>
+      <span class="m-kind">${kind === "photo" ? "Photo" : kind === "video" ? "Video" : "Audio"}</span>
       <span class="m-cap">${esc(it.name)}</span>
     </div>`;
   }).join("");
+  mediaUpdateSel();
 }
 function MEDIA_ICON(ext) {
   if (KIND.img.has(ext)) return "photo";
@@ -2920,9 +2996,19 @@ function bindEvents() {
     renderMedia();
   });
   $("#mediaGrid").addEventListener("click", e => {
+    if (e.target.closest(".m-check")) return;
     const tile = e.target.closest("[data-media]");
     if (tile) openPlayer(tile.dataset.media);
   });
+  $("#mediaGrid").addEventListener("change", e => {
+    const cb = e.target.closest("input[data-mselect]");
+    if (cb) mediaTogglePick(cb);
+  });
+  $("#mediaSelAll").addEventListener("change", e => mediaSelectAll(e.target.checked));
+  $("#mediaClearBtn").addEventListener("click", () => mediaSelectAll(false));
+  $("#mediaDownloadBtn").addEventListener("click", mediaDownloadSelected);
+  $("#mediaDeleteBtn").addEventListener("click", mediaDeleteSelected);
+  $("#mediaAddFolderBtn").addEventListener("click", () => openAddDialog());
   const deepBtn = $("#deepScanBtn");
   if (deepBtn) deepBtn.addEventListener("click", deepScanMedia);
 

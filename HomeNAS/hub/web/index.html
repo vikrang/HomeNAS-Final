@@ -66,7 +66,7 @@
 <header class="topbar">
   <div class="brand">
     <span class="logo"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3v8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span>
-    <div class="brand-text"><b>HomeNAS</b><span class="chip" id="brandVer">v2.6</span></div>
+    <div class="brand-text"><b>HomeNAS</b><span class="chip" id="brandVer">v2.7</span></div>
   </div>
 
   <nav class="tabs" id="tabs">
@@ -348,9 +348,18 @@
           </div>
           <button class="btn small" id="scanBtn"><svg class="i"><use href="#i-refresh"/></svg> Scan current drive</button>
           <button class="btn small" id="deepScanBtn" title="Scan up to 1500 items from the whole drive">Deep scan</button>
+          <button class="btn small" id="mediaAddFolderBtn"><svg class="i"><use href="#i-plus"/></svg> Add folder</button>
         </div>
       </div>
-      <p class="hint" id="mediaHint">Tap any tile to play it right here — video and audio stream with seek, photos open full-screen with a slideshow. Scans sample quickly (about 400 items); “Deep scan” digs up to 1500.</p>
+      <p class="hint" id="mediaHint">Tap any tile to play it right here — video and audio stream with seek, photos open full-screen with a slideshow. Scans sample quickly (about 400 items, always reserving room for music); “Deep scan” digs up to 1500.</p>
+      <div class="media-selbar" id="mediaSelBar" hidden>
+        <label class="fine media-selall"><input type="checkbox" id="mediaSelAll"> Select all</label>
+        <span class="fine" id="mediaSelCount">0 selected</span>
+        <span class="spacer"></span>
+        <button class="btn small" id="mediaDownloadBtn" disabled><svg class="i"><use href="#i-download"/></svg> Download</button>
+        <button class="btn small danger" id="mediaDeleteBtn" disabled><svg class="i"><use href="#i-trash"/></svg> Delete</button>
+        <button class="btn small" id="mediaClearBtn" disabled>Clear</button>
+      </div>
       <div id="mediaGrid" class="media-grid"></div>
       <div id="mediaEmpty" class="empty">
         <svg class="i big"><use href="#i-image"/></svg>
