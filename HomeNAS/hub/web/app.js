@@ -83,7 +83,15 @@ function kindOf(entry) {
   }
   return "file";
 }
+const PHONE_RE = /^phone:\/\/([^/]+)\/(\d+)(?:\/(.+))?$/;
+function phonePart(path) {
+  const m = PHONE_RE.exec(path || "");
+  if (!m) return null;
+  return { ip: m[1], root: m[2], rel: m[3] || "" };
+}
 function fileUrl(path, inline = true) {
+  const p = phonePart(path);
+  if (p) return "/api/phone/file?ip=" + enc(p.ip) + "&root=" + enc(p.root) + "&path=" + enc(p.rel);
   return "/api/fs/file?path=" + enc(path) + (inline ? "&inline=1" : "");
 }
 
@@ -247,13 +255,19 @@ function fillFileRoots(st) {
   const sel = $("#fileRootSel");
   if (!sel) return;
   const roots = (st.sources || []).filter(s => s.exists);
-  const sig = roots.map(s => s.path + "|" + s.name).join("~");
+  const phones = (st.phones || []).filter(p => p.online && p.roots && p.roots.length);
+  const sig = roots.map(s => s.path + "|" + s.name).join("~") + "#" +
+    phones.map(p => p.ip + "|" + p.name + "|" + p.roots.join(",")).join("~");
   if (sel.dataset.sig !== sig) {
-    sel.innerHTML = roots.map(s => `<option value="${esc(s.path)}">${esc(s.name)}</option>`).join("");
+    sel.innerHTML =
+      roots.map(s => `<option value="${esc(s.path)}">${esc(srcLabel(s))}</option>`).join("") +
+      phones.flatMap(p => p.roots.map((r, i) =>
+        `<option value="phone://${esc(p.ip)}/${i}">Phone: ${esc(p.name)} · ${esc(r)}</option>`)).join("");
     sel.dataset.sig = sig;
   }
-  if (state.root && roots.some(s => norm(s.path) === norm(state.root))) sel.value = state.root;
-  sel.hidden = !roots.length;
+  if (state.root && (roots.some(s => norm(s.path) === norm(state.root)) || phonePart(state.root)))
+    sel.value = state.root;
+  sel.hidden = !(roots.length || phones.length);
 }
 
 function fillMediaRoots(st) {
@@ -443,7 +457,7 @@ function renderHome(st, phoneUrl) {
     `<div class="net-row"><span>${k}</span><code>${esc(v)}</code></div>`).join("");
 
   $("#quickSources").innerHTML = (st.sources || []).map(s =>
-    `<button class="chip${s.exists ? "" : " off"}" data-source="${esc(s.path)}" title="${s.exists ? "Open" : "Not connected right now"}">${svg("folder")} ${esc(s.name)}</button>`).join("");
+    `<button class="chip${s.exists ? "" : " off"}" data-source="${esc(s.path)}" title="${s.exists ? "Open" : "Not connected right now"}">${svg("folder")} ${esc(srcLabel(s))}</button>`).join("");
 }
 function setRing(ringSel, textSel, pct) {
   pct = Math.max(0, Math.min(100, pct || 0));
@@ -513,7 +527,23 @@ function deadSource(path) {
   return (state.status?.sources || []).find(s => !s.exists && norm(s.path).replace(/[\\/]+$/, "") === p) || null;
 }
 
+function srcDriveSuffix(p) {
+  const m = /^([A-Za-z]):[\\/]?$/.exec(p || "");
+  return m ? " (" + m[1].toUpperCase() + ":)" : "";
+}
+
+function srcLabel(s) {
+  const suf = srcDriveSuffix(s.path);
+  if (!suf) return s.name;
+  const letter = suf.charAt(2);
+  const named = new RegExp("(^|[^A-Za-z])" + letter.toUpperCase() + "($|[^A-Za-z])", "i").test(s.name);
+  return named ? s.name : s.name + suf;
+}
+
 async function openPath(path, name = "") {
+  const ph = phonePart(path);
+  if (ph) return openPhonePath(ph, name);
+  state.phone = null;
   const dead = deadSource(path);
   if (dead) {
     toast(`${dead.name} is not connected — plug the drive in, then reopen.`, true);
@@ -545,6 +575,31 @@ async function openPath(path, name = "") {
       state.entries = [];
       renderFiles();
     }
+  } finally {
+    state.loading = false;
+  }
+}
+
+async function openPhonePath(ph, name = "") {
+  state.loading = true;
+  try {
+    const d = await api(`/api/phone/list?ip=${enc(ph.ip)}&root=${enc(ph.root)}&path=${enc(ph.rel)}`);
+    const base = `phone://${ph.ip}/${ph.root}`;
+    state.phone = { ip: ph.ip, root: ph.root, rel: ph.rel };
+    state.path = base + (ph.rel ? "/" + ph.rel : "");
+    state.root = base;
+    state.rootName = name || `Phone ${ph.ip}`;
+    state.entries = (d.entries || []).map(e => ({ ...e, path: base + "/" + e.path }));
+    state.selected.clear();
+    updateSelBar();
+    state.search = "";
+    $("#searchInput").value = "";
+    setView("files", false);
+    history.replaceState(null, "", "#files");
+    renderFiles();
+    toast("Phone storage · read-only");
+  } catch (e) {
+    toast(e.message, true);
   } finally {
     state.loading = false;
   }
@@ -681,6 +736,7 @@ function selectAllVisible(on) {
 }
 
 async function deleteSelected() {
+  if (phoneReadonly()) return;
   const paths = Array.from(state.selected);
   if (!paths.length) return;
   const ok = await askConfirm({
@@ -704,6 +760,7 @@ async function deleteSelected() {
 
 async function openDest(mode) {
   if (!state.selected.size) return;
+  if (phoneReadonly()) return;
   state.dest = { mode, path: state.path, root: state.root };
   $("#destTitle").textContent = mode === "copy" ? "Copy selected items to…" : "Move selected items to…";
   $("#destGoBtn").textContent = mode === "copy" ? "Copy here" : "Move here";
@@ -760,18 +817,18 @@ function openCtx(x, y) {
   const items = [];
   if (one) {
     items.push(`<button class="ctx-item" data-ctx="view">${svg(one.dir ? "folder" : "file")} ${one.dir ? "Open folder" : "View"}</button>`);
-    items.push(`<button class="ctx-item" data-ctx="rename">${svg("pencil")} Rename</button>`);
+    if (!state.phone) items.push(`<button class="ctx-item" data-ctx="rename">${svg("pencil")} Rename</button>`);
     if (!one.dir) {
       items.push(`<a class="ctx-item" href="${fileUrl(one.path, false)}" download>${svg("download")} Download</a>`);
     }
     items.push(`<div class="ctx-sep"></div>`);
   }
-  if (sel.length) {
+  if (sel.length && !state.phone) {
     items.push(`<button class="ctx-item" data-ctx="copy">${svg("copy")} Copy${many}</button>`);
     items.push(`<button class="ctx-item" data-ctx="move">${svg("move")} Move${many}</button>`);
     items.push(`<button class="ctx-item danger" data-ctx="delete">${svg("trash")} Delete${many}</button>`);
-  } else {
-    items.push(`<button class="ctx-item" data-ctx="newfolder">${svg("plus")} New folder</button>`);
+  } else if (!sel.length) {
+    if (!state.phone) items.push(`<button class="ctx-item" data-ctx="newfolder">${svg("plus")} New folder</button>`);
     items.push(`<button class="ctx-item" data-ctx="selectall">${svg("list")} Select all</button>`);
   }
   menu.innerHTML = items.join("");
@@ -801,7 +858,14 @@ function renderCrumbs() {
   ).join("");
 }
 
+function phoneReadonly() {
+  if (!state.phone) return false;
+  toast("Phone storage is read-only — those files live on the phone. Download copies them here.", true);
+  return true;
+}
+
 async function renameEntry(entry) {
+  if (phoneReadonly()) return;
   const name = await askText({
     title: "Rename",
     hint: entry.name,
@@ -817,6 +881,7 @@ async function renameEntry(entry) {
 }
 
 async function deleteEntry(entry) {
+  if (phoneReadonly()) return;
   const ok = await askConfirm({
     title: "Delete “" + entry.name + "”?",
     text: entry.dir
@@ -895,6 +960,7 @@ function ensureRemoteDir(base, relDirs, made) {
 }
 
 async function uploadFiles(fileList, keepTree) {
+  if (phoneReadonly()) return;
   const files = Array.from(fileList);
   if (!files.length) return;
   const made = new Set();
@@ -1539,7 +1605,7 @@ function renderDrivesView(st) {
   $("#sourceList").innerHTML = sources.map(s =>
     `<div class="source-row${s.exists ? "" : " off"}">
       <span class="d-icon">${svg("folder")}</span>
-      <span class="sr-text"><b>${esc(s.name)}</b><i>${s.exists ? esc(s.path) + " · " + fmtBytes(s.free) + " free" : esc(s.path) + " · not connected"}</i></span>
+      <span class="sr-text"><b>${esc(srcLabel(s))}</b><i>${s.exists ? esc(s.path) + " · " + fmtBytes(s.free) + " free" : esc(s.path) + " · not connected"}</i></span>
       <span style="display:flex;gap:4px">
         <button class="icon-btn small" data-browse="${esc(s.path)}" title="${s.exists ? "Open" : "Not connected"}">${svg("chev-r")}</button>
         <button class="icon-btn small danger" data-removesource="${esc(s.path)}" title="Remove">${svg("x")}</button>
@@ -2743,6 +2809,7 @@ function bindEvents() {
   document.addEventListener("keydown", e => { if (e.key === "Escape") closeCtx(); });
 
   $("#newFolderBtn").addEventListener("click", async () => {
+    if (phoneReadonly()) return;
     const name = await askText({ title: "New folder", hint: state.path, value: "", ok: "Create" });
     if (!name) return;
     try {
@@ -2771,6 +2838,15 @@ function bindEvents() {
     window.hnFolderUploaded = msg => {
       toast(msg || "Folder uploaded", String(msg).indexOf("failed") !== -1);
       if (state.view === "files") openPath(state.path);
+    };
+  }
+
+  if (window.HN && typeof window.HN.hasPhoneShare === "function" && window.HN.hasPhoneShare()) {
+    $("#phoneShareRow").hidden = false;
+    $("#shareStorageBtn").addEventListener("click", () => window.HN.shareStorage());
+    window.hnPhoneShared = msg => {
+      toast(msg || "Phone storage shared");
+      loadStatus(true);
     };
   }
 

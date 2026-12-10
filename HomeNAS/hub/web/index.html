@@ -208,6 +208,10 @@
             <h3 class="pair-sub">Phones paired with this PC</h3>
             <div id="pairDevices"><p class="fine">No phones paired yet.</p></div>
             <p class="fine">Phones work only on this home network or your Tailscale network. Forgetting a phone here just removes it from this list.</p>
+            <div class="mini-actions" id="phoneShareRow" hidden style="margin-top:10px">
+              <button class="btn small" id="shareStorageBtn"><svg class="i"><use href="#i-folder"/></svg> Share this phone's storage</button>
+              <span class="fine" id="phoneShareHint">Read-only: lets Files on any PC open your phone folders while the app is open.</span>
+            </div>
           </div>
         </div>
       </article>

@@ -2,3 +2,13 @@
 # The path can be a whole drive (D:\) or any folder.
 # Edit in Notepad, save, then restart with Start-Server.bat.
 
+System (C:) | C:\
+Disk D | D:\
+Disk E | E:\
+Disk F | F:\
+
+# Optional: to also see the OTHER desktop in this same web page,
+# map its SMB share in File Explorer first (for example as Z:), then add:
+# Other PC | Z:\
+Local Disk (H:) | H:\
+Sep 19 2019 (G:) | G:\

@@ -1253,6 +1253,7 @@ def status_payload():
         "sources": read_sources(),
         "exposeAll": expose_all_enabled(),
         "devices": read_devices(),
+        "phones": phones_public(),
     }
 
 
@@ -2205,6 +2206,92 @@ def phone_import(name=""):
     data = _phone_script("import", name=name, dest=str(dest))
     data["dest"] = str(dest)
     return data
+
+
+# ---------------------------------------------------------------- phone storage
+
+PHONES_FILE = DATA / "phones.json"
+_phone_lock = threading.Lock()
+
+
+def _phones_load():
+    try:
+        data = json.loads(read_text(PHONES_FILE) or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _phones_save(data):
+    try:
+        write_text(PHONES_FILE, json.dumps(data, indent=1))
+    except Exception:
+        pass
+
+
+def phone_announce(ip, data):
+    name = re.sub(r"\s+", " ", str(data.get("name") or "")).strip()[:40] or "Android phone"
+    token = str(data.get("token") or "")
+    try:
+        port = int(data.get("port") or 0)
+    except Exception:
+        port = 0
+    if not ip or not token or not (1 <= port <= 65535):
+        raise ValueError("bad phone announcement")
+    roots = [str(r)[:60] for r in (data.get("roots") or []) if str(r).strip()][:8]
+    with _phone_lock:
+        reg = _phones_load()
+        reg[ip] = {"ip": ip, "port": port, "token": token, "name": name,
+                   "roots": roots, "last": int(time.time())}
+        _phones_save(reg)
+    return phones_public()
+
+
+def phones_public():
+    now = time.time()
+    with _phone_lock:
+        reg = _phones_load()
+    out = []
+    for ip, p in reg.items():
+        last = int(p.get("last") or 0)
+        out.append({"ip": ip, "port": int(p.get("port") or 0), "name": p.get("name") or ip,
+                    "roots": p.get("roots") or [], "last": last,
+                    "online": (now - last) < 90})
+    out.sort(key=lambda p: p["name"].lower())
+    return out
+
+
+def phone_target(ip):
+    with _phone_lock:
+        p = _phones_load().get(ip)
+    if not p:
+        raise ValueError("phone is not sharing its storage")
+    if time.time() - int(p.get("last") or 0) > 3600:
+        raise ValueError("phone has not checked in for a while - open the app")
+    return p
+
+
+def _phone_url(p, path):
+    return "http://%s:%d%s" % (p["ip"], p["port"], path)
+
+
+def phone_list(ip, root, path):
+    p = phone_target(ip)
+    url = _phone_url(p, "/list?root=%s&path=%s&t=%s" % (
+        urllib.parse.quote(str(root)), urllib.parse.quote(path or ""),
+        urllib.parse.quote(p["token"])))
+    req = urllib.request.Request(url, headers={"User-Agent": "HomeNAS/" + VERSION})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def phone_open(ip, root, path):
+    p = phone_target(ip)
+    url = _phone_url(p, "/file?root=%s&path=%s&t=%s" % (
+        urllib.parse.quote(str(root)), urllib.parse.quote(path or ""),
+        urllib.parse.quote(p["token"])))
+    req = urllib.request.Request(url, headers={"User-Agent": "HomeNAS/" + VERSION})
+    return urllib.request.urlopen(req, timeout=30)
 
 
 # ---------------------------------------------------------------- peer copy
@@ -3229,6 +3316,54 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(dlna_status())
             elif path == "/api/lan/scan":
                 self._json(lan_scan(force=(self._query().get("force") or ["0"])[0] == "1"))
+            elif path == "/api/phones":
+                self._json({"ok": True, "phones": phones_public()})
+            elif path == "/api/phone/list":
+                q = self._query()
+                try:
+                    self._json(phone_list((q.get("ip") or [""])[0],
+                                          (q.get("root") or ["0"])[0],
+                                          (q.get("path") or [""])[0]))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    self._json({"ok": False, "error": "phone: %s" % e}, 502)
+            elif path == "/api/phone/file":
+                q = self._query()
+                try:
+                    r = phone_open((q.get("ip") or [""])[0],
+                                   (q.get("root") or ["0"])[0],
+                                   (q.get("path") or [""])[0])
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                    return
+                except Exception as e:
+                    self._json({"ok": False, "error": "phone: %s" % e}, 502)
+                    return
+                try:
+                    name = os.path.basename((q.get("path") or ["file"])[0]) or "file"
+                    self.send_response(200)
+                    self.send_header("Content-Type",
+                                     r.headers.get("Content-Type") or "application/octet-stream")
+                    clen = r.headers.get("Content-Length")
+                    if clen:
+                        self.send_header("Content-Length", clen)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Disposition",
+                                     'inline; filename="%s"' % re.sub(r'["\r\n]', "_", name))
+                    self.end_headers()
+                    while True:
+                        chunk = r.read(262144)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
             elif path == "/api/peer/roots":
                 q = self._query()
                 try:
@@ -3510,6 +3645,13 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     log("peer fs failed: %r" % e)
                     self._json({"ok": False, "error": str(e)}, 500)
+            elif path == "/api/phone/announce":
+                try:
+                    result = phone_announce(self.client_address[0], data)
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                    return
+                self._json({"ok": True, "phones": result})
             elif path == "/api/pair/claim":
                 try:
                     result = pair_claim(str(data.get("code") or ""),
