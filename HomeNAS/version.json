@@ -1,4 +1,4 @@
 {
- "version": "3.1",
- "notes": "The left rail is now the drive picker: choose a PC, choose a drive, and Files, Media and Drives fill from it — read-only for other PCs. Media from other PCs streams through this hub (plays instead of downloading). Music covers: missing covers auto-fetch from the track's tag or iTunes; any track (this PC or another) can get a cover picked online from the player, saved in data/artcache and replaced any time. This PC card now has Wake, Files, Restart hub and Shut down. APK 2.5 unchanged — the phone loads this UI."
+ "version": "3.2",
+ "notes": "Cover search now finds real tracks: filenames with underscores or extra words are cleaned, and song titles are searched too, not just albums; a cover you pick replaces the old one instantly (cache-busted). Files that Windows shows but cannot read (phone/cloud placeholders, locked files) now give a clear error instead of a broken stream. Rail drive picker, peer streaming and the local power buttons are unchanged from 3.1. APK 2.5 unchanged — the phone loads this UI."
 }

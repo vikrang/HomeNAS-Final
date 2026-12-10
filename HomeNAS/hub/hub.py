@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.1"
+VERSION = "3.2"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -2923,21 +2924,13 @@ def album_art(path):
                    ("%s %s" % (artist, title)).strip()
             if term:
                 try:
-                    q = urllib.parse.quote(term)
-                    url = ("https://itunes.apple.com/search?term=%s&entity=album&limit=1" % q)
-                    with urllib.request.urlopen(url, timeout=6) as r:
-                        data = json.load(r)
-                    results = data.get("results") or []
-                    art_url = results[0].get("artworkUrl100") if results else ""
+                    art_url = itunes_cover_url(term)
                     if art_url:
-                        art_url = art_url.replace("100x100bb", "600x600bb")
                         with urllib.request.urlopen(art_url, timeout=8) as r:
                             blob = r.read(4000000)
                         name = key + ".jpg"
                         (ART_DIR / name).write_bytes(blob)
-                        meta.update({"file": name, "mime": "image/jpeg",
-                                     "album": meta["album"] or results[0].get("collectionName", ""),
-                                     "artist": meta["artist"] or results[0].get("artistName", "")})
+                        meta.update({"file": name, "mime": "image/jpeg"})
                 except Exception:
                     pass
             meta["searched"] = True
@@ -3031,21 +3024,70 @@ def set_peer_art(host, path, url):
     return {"ok": True, "file": name, "mime": ctype, "bytes": len(blob)}
 
 
+_ART_NOISE = re.compile(r"\b(full|complete|audio|video|song|lyrics|mp3|flac|1080p|720p|hd)\b", re.I)
+
+
+def _itunes_clean(term):
+    term = re.sub(r"[_.]+", " ", term or "")
+    return re.sub(r"\s+", " ", term).strip()
+
+
+def _itunes_terms(term):
+    out = []
+    for t in (term,
+              re.sub(r"\s+", " ", _ART_NOISE.sub(" ", term)).strip(),
+              " ".join(term.split()[:2])):
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def _itunes_search(term, entity, limit=8):
+    url = ("https://itunes.apple.com/search?term=%s&entity=%s&limit=%d"
+           % (urllib.parse.quote(term), entity, limit))
+    with urllib.request.urlopen(url, timeout=8) as r:
+        return json.load(r).get("results") or []
+
+
+def itunes_cover_url(term):
+    for t in _itunes_terms(_itunes_clean(term)):
+        for entity in ("album", "song"):
+            try:
+                results = _itunes_search(t, entity, 3)
+            except Exception:
+                continue
+            for it in results:
+                art = it.get("artworkUrl100") or ""
+                if art:
+                    return art.replace("100x100bb", "600x600bb")
+    return ""
+
+
 def search_album_art(query):
-    query = (query or "").strip()
+    query = _itunes_clean(query)
     if not query:
         raise ValueError("type a song or album name to search")
-    url = "https://itunes.apple.com/search?term=%s&entity=album&limit=8" % urllib.parse.quote(query)
-    with urllib.request.urlopen(url, timeout=8) as r:
-        data = json.load(r)
-    out = []
-    for it in data.get("results") or []:
+    results = []
+    for t in _itunes_terms(query):
+        results = _itunes_search(t, "album", 8)
+        if len(results) < 4:
+            results = results + _itunes_search(t, "song", 8)
+        if results:
+            break
+    out, seen = [], set()
+    for it in results:
         art = it.get("artworkUrl100") or ""
         if not art:
             continue
-        out.append({"title": it.get("collectionName") or "",
+        url = art.replace("100x100bb", "600x600bb")
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append({"title": it.get("collectionName") or it.get("trackName") or "",
                     "artist": it.get("artistName") or "",
-                    "url": art.replace("100x100bb", "600x600bb")})
+                    "url": url})
+        if len(out) >= 8:
+            break
     return out
 
 
@@ -3088,15 +3130,8 @@ def peer_art_cached(host, path):
             if not term:
                 term = _guess_query(os.path.basename(path or ""))
             try:
-                q = urllib.parse.quote(term)
-                with urllib.request.urlopen(
-                        "https://itunes.apple.com/search?term=%s&entity=album&limit=1" % q,
-                        timeout=6) as r:
-                    data = json.load(r)
-                res = data.get("results") or []
-                art_url = res[0].get("artworkUrl100") if res else ""
+                art_url = itunes_cover_url(term)
                 if art_url:
-                    art_url = art_url.replace("100x100bb", "600x600bb")
                     with urllib.request.urlopen(art_url, timeout=8) as r:
                         blob = r.read(4000000)
             except Exception:
@@ -3411,11 +3446,17 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_file(self):
         q = self._query()
         path = (q.get("path") or [""])[0]
-        real = inside_roots(path)
-        if not real or not os.path.isfile(real):
-            self._send(404, "file not found", "text/plain; charset=utf-8")
+        try:
+            real = inside_roots(path)
+            if not real or not os.path.isfile(real):
+                self._send(404, "file not found", "text/plain; charset=utf-8")
+                return
+            size = os.path.getsize(real)
+            handle = open(real, "rb")
+        except OSError:
+            self._json({"ok": False,
+                        "error": "this file is not readable right now (cloud placeholder or locked)"}, 409)
             return
-        size = os.path.getsize(real)
         ctype = mimetypes.guess_type(real)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/json", "application/xml"):
             ctype += "; charset=utf-8"
@@ -3434,6 +3475,7 @@ class Handler(BaseHTTPRequestHandler):
                 start = max(0, size - int(m.group(2)))
             end = min(end, size - 1)
             if start >= size or start > end:
+                handle.close()
                 self.send_response(416)
                 self.send_header("Content-Range", "bytes */%d" % size)
                 self.send_header("Content-Length", "0")
@@ -3441,6 +3483,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             code = 206
         length = 0 if size == 0 else end - start + 1
+        try:
+            handle.seek(start)
+            first = handle.read(min(262144, length)) if length else b""
+        except OSError:
+            handle.close()
+            self._json({"ok": False,
+                        "error": "this file is not readable right now (cloud placeholder or locked)"}, 409)
+            return
         name = os.path.basename(real)
         disp = "inline" if inline else "attachment"
         self.send_response(code)
@@ -3460,17 +3510,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         try:
-            with open(real, "rb") as f:
-                f.seek(start)
-                left = length
-                while left > 0:
-                    chunk = f.read(min(262144, left))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    left -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+            left = length
+            chunk = first
+            while chunk and left > 0:
+                self.wfile.write(chunk)
+                left -= len(chunk)
+                if left <= 0:
+                    break
+                chunk = handle.read(min(262144, left))
+        except (BrokenPipeError, ConnectionResetError, OSError):
             pass
+        finally:
+            handle.close()
 
     def _serve_zip(self):
         z = deliverable_zip()
@@ -3849,7 +3900,7 @@ class Handler(BaseHTTPRequestHandler):
         except PermissionError as e:
             self._json({"ok": False, "error": str(e)}, 403)
         except Exception as e:
-            log("GET %s failed: %r" % (path, e))
+            log("GET %s failed: %r\n%s" % (path, e, traceback.format_exc()))
             self._json({"ok": False, "error": str(e)}, 500)
 
     def do_POST(self):

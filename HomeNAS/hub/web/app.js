@@ -1552,12 +1552,21 @@ function openArtSearch() {
   const it = state.player.items[state.player.idx];
   if (!it) return;
   const dlg = $("#coverDialog");
-  $("#coverQuery").value = it.name.replace(/\.[^.]+$/, "");
+  const fallback = it.name.replace(/\.[^.]+$/, "");
+  $("#coverQuery").value = state.player.query || fallback;
   $("#coverResults").innerHTML = "";
   $("#coverUrl").value = "";
   $("#coverHint").textContent = "Click a cover to save it in this PC's cover cache.";
   dlg.showModal();
   coverSearch();
+}
+
+function cleanSearchWords(q) {
+  return (q || "")
+    .replace(/[_.\-]+/g, " ")
+    .replace(/\b(full|complete|audio|video|song|lyrics|mp3|flac|1080p|720p|hd)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 async function coverSearch() {
@@ -1566,8 +1575,15 @@ async function coverSearch() {
   $("#coverHint").textContent = "Searching…";
   $("#coverResults").innerHTML = "";
   try {
-    const r = await api("/api/art/search?q=" + enc(q));
-    const res = r.results || [];
+    let res = (await api("/api/art/search?q=" + enc(q))).results || [];
+    if (!res.length) {
+      const alt = cleanSearchWords(q);
+      if (alt && alt !== q) {
+        $("#coverHint").textContent = `Nothing for “${q}” — trying “${alt}”…`;
+        res = (await api("/api/art/search?q=" + enc(alt))).results || [];
+        if (res.length) $("#coverQuery").value = alt;
+      }
+    }
     $("#coverHint").textContent = res.length
       ? "Click a cover to save it in this PC's cover cache."
       : "Nothing found — try different words, or paste an image link below.";
