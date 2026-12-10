@@ -1,14 +1,23 @@
-$identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Start-Process powershell.exe -Verb RunAs -ArgumentList ('-NoProfile -NoExit -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"')
-    exit
+$ErrorActionPreference = 'Stop'
+
+$startup = [Environment]::GetFolderPath('Startup')
+$lnkPath = Join-Path $startup 'HomeNAS Hub.lnk'
+$removed = $false
+if (Test-Path -LiteralPath $lnkPath) {
+    Remove-Item -LiteralPath $lnkPath -Force
+    $removed = $true
 }
 
-$task = 'HomeNAS File Server'
-$existing = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-if ($existing) {
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false
+if (Get-ScheduledTask -TaskName 'HomeNAS File Server' -ErrorAction SilentlyContinue) {
+    try {
+        Unregister-ScheduledTask -TaskName 'HomeNAS File Server' -Confirm:$false -ErrorAction Stop
+        $removed = $true
+    } catch {
+        Write-Host 'Could not remove the old scheduled task. Run Remove-Autostart.bat as administrator.' -ForegroundColor Yellow
+    }
+}
+
+if ($removed) {
     Write-Host 'Autostart removed.' -ForegroundColor Green
 } else {
     Write-Host 'Autostart was not enabled.' -ForegroundColor Yellow

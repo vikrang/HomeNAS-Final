@@ -1,21 +1,23 @@
-$identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Start-Process powershell.exe -Verb RunAs -ArgumentList ('-NoProfile -NoExit -ExecutionPolicy Bypass -File "' + $PSCommandPath + '"')
-    exit
-}
+$ErrorActionPreference = 'Stop'
 
-$Root   = Split-Path $PSScriptRoot -Parent
-$script = Join-Path $PSScriptRoot 'start.ps1'
-$task   = 'HomeNAS File Server'
+$Root = Split-Path $PSScriptRoot -Parent
+$startup = [Environment]::GetFolderPath('Startup')
+$lnkPath = Join-Path $startup 'HomeNAS Hub.lnk'
 
-$action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $script + '"')
-$trigger = New-ScheduledTaskTrigger -AtLogOn
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+$shell = New-Object -ComObject WScript.Shell
+$lnk = $shell.CreateShortcut($lnkPath)
+$lnk.TargetPath = Join-Path $Root 'HomeNAS.bat'
+$lnk.WorkingDirectory = $Root
+$lnk.WindowStyle = 7
+$lnk.Description = 'Start the HomeNAS dashboard and file server'
+$chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+if (Test-Path -LiteralPath $chrome) { $lnk.IconLocation = $chrome + ',0' }
+$lnk.Save()
 
-Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Description 'Starts the HomeNAS web file server when you log in' -Force | Out-Null
+Get-ScheduledTask -TaskName 'HomeNAS File Server' -ErrorAction SilentlyContinue |
+    Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
 
 Write-Host ''
-Write-Host ('Autostart enabled. The server starts automatically at logon (' + $env:USERNAME + ').') -ForegroundColor Green
-Write-Host 'It runs hidden; use Start-Server.bat or Stop-Server.bat to manage it manually.'
+Write-Host ('Autostart enabled. The HomeNAS dashboard starts at logon (' + $env:USERNAME + ').') -ForegroundColor Green
+Write-Host 'Use Remove-Autostart.bat to turn this off.'
 Read-Host 'Press Enter to close'

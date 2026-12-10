@@ -68,19 +68,8 @@ if ($existing -notcontains $line) {
     Write-Host ('Source already present: ' + $line) -ForegroundColor DarkGray
 }
 
-$portText = Get-Content -LiteralPath (Join-Path $Root 'config\port.txt') -Raw -ErrorAction SilentlyContinue
-if ($null -eq $portText) { $portText = '8080' }
-$portText = $portText.Trim()
-if ($portText -notmatch '^\d+$') { $portText = '8080' }
-
-$listening = Get-NetTCPConnection -LocalPort ([int]$portText) -State Listen -ErrorAction SilentlyContinue
-if ($listening) {
-    Write-Host 'Restarting the file server to show the new source...' -ForegroundColor Cyan
-    & taskkill.exe /IM filebrowser.exe /F | Out-Null
-    Start-Sleep -Seconds 2
-}
-Start-Process (Join-Path $Root 'Open-FileManager.bat')
+Start-Process (Join-Path $Root 'HomeNAS.bat')
 
 Write-Host ''
-Write-Host ('Done. "' + $SourceName + '" now appears in the sidebar.') -ForegroundColor Green
+Write-Host ('Done. "' + $SourceName + '" now appears in the dashboard drives list.') -ForegroundColor Green
 Write-Host 'The Linux machine must be on whenever you open that source. The drive reconnects at each logon.' -ForegroundColor DarkGray

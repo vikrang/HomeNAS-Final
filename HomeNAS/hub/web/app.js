@@ -1,4 +1,4 @@
-/* ============================================================ HomeNAS v2.1 */
+/* ============================================================ HomeNAS v2.3 */
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -16,10 +16,25 @@ const state = {
   dir: 1,
   layout: localStorage.getItem("hn.layout") || "list",
   search: "",
-  media: { items: [], kind: "all", root: "", name: "", busy: false },
+  media: { items: [], kind: "all", root: "", name: "", busy: false, token: 0, pending: null, limit: 400 },
+  mediaLimit: 400,
+  player: { items: [], idx: -1, timer: null, query: "" },
+  lan: null,
+  lanBusy: false,
+  printers: null,
+  printersBusy: false,
+  sysinfo: null,
+  sysinfoBusy: false,
+  autostart: null,
   cloudProviders: null,
   cloudLoading: false,
   pair: null,
+  selected: new Set(),
+  dest: null,
+  peer: { from: "", to: "", fromPath: "", toPath: "", items: [], sel: new Map(), busy: false,
+          dlg: { side: "", host: "", path: "", atRoots: true, parent: null, entries: [] } },
+  rail: { sel: "local", host: "", name: "", roots: null, busy: false, error: "" },
+  twin: { ready: false, active: "l", busy: false, l: null, r: null },
 };
 
 const ICON = {
@@ -214,6 +229,8 @@ function renderStatus(st) {
   $("#phoneUrl").textContent = phoneUrl;
   $("#phoneUrl2").textContent = phoneUrl;
 
+  const exposeChk = $("#exposeAll");
+  if (exposeChk) exposeChk.checked = !!st.exposeAll;
   renderMachines(st);
   renderRailDrives(st);
   renderHome(st, phoneUrl);
@@ -222,6 +239,8 @@ function renderStatus(st) {
   updateWakeLabel(st);
   fillMediaRoots(st);
   fillFileRoots(st);
+  renderDlna(st);
+  if (state.twin.ready) twinFillHosts();
 }
 
 function fillFileRoots(st) {
@@ -261,26 +280,128 @@ function updateWakeLabel(st) {
 }
 
 function renderMachines(st) {
+  const rail = state.rail;
   const rows = [];
-  rows.push(`<button class="machine" data-machine="local" title="Open files">
+  rows.push(`<button class="machine${rail.sel === "local" ? " is-sel" : ""}" data-machine="local" title="Show this PC's shared drives">
     <span class="dot on"></span>
     <span class="m-text"><b>${esc(st.host)} (This PC)</b><i>${esc(st.platform === "linux" ? "Linux" : "Windows")} · ${esc(primaryIp(st))}</i></span>
   </button>`);
   otherDevices(st).forEach(d => {
-    rows.push(`<button class="machine" data-machine="${esc(d.name)}" title="Wake and open device">
+    rows.push(`<button class="machine${rail.sel === d.name ? " is-sel" : ""}" data-machine="${esc(d.name)}" title="Show ${esc(d.name)}'s shared drives">
       <span class="dot ${d.online ? "on" : ""}"></span>
       <span class="m-text"><b>${esc(d.name)}</b><i>${d.online ? "Online" : "Asleep"} · ${esc(d.mac)}</i></span>
+    </button>`);
+  });
+  ((state.pair && state.pair.devices) || []).forEach(p => {
+    const fresh = p.last && (Date.now() / 1000 - Number(p.last)) < 300;
+    rows.push(`<button class="machine machine-phone" data-phone-pair="${esc(p.id)}" title="Paired phone — tap to see how to browse files">
+      <span class="dot ${fresh ? "on" : ""}"></span>
+      <span class="m-text"><b>${esc(p.name)}</b><i>Paired phone · ${esc(p.ip || "same network")}</i></span>
     </button>`);
   });
   $("#machineList").innerHTML = rows.join("");
 }
 
+function railMachineIp(name) {
+  const st = state.status || {};
+  const d = (st.devices || []).find(x => x.name === name);
+  if (d && d.ip) return d.ip;
+  const lan = (state.lan && state.lan.hosts) || [];
+  const h = lan.find(x => (d && sameMac(x.mac, d.mac)) || x.hostname === name);
+  return (h && h.ip) || name;
+}
+
+function selectMachine(name) {
+  const st = state.status || {};
+  if (!name || name === "local") {
+    state.rail = { sel: "local", host: "", name: st.host || "This PC", roots: null, busy: false, error: "" };
+    renderMachines(st);
+    renderRailDrives(st);
+    renderDevices(st);
+    return;
+  }
+  state.rail = { sel: name, host: railMachineIp(name), name, roots: null, busy: true, error: "" };
+  renderMachines(st);
+  renderRailRoots();
+  renderDevices(st);
+  loadRailRoots();
+}
+
+async function loadRailRoots() {
+  const r = state.rail;
+  if (r.sel === "local") return;
+  r.busy = true;
+  r.error = "";
+  renderRailRoots();
+  try {
+    const data = await api(`/api/peer/roots?host=${enc(r.host)}`);
+    if (state.rail !== r) return;
+    r.roots = (data.sources || []).filter(s => s.exists);
+  } catch (e) {
+    if (state.rail !== r) return;
+    r.error = e.message || "That PC is not reachable";
+  } finally {
+    if (state.rail === r) {
+      r.busy = false;
+      renderRailRoots();
+    }
+  }
+}
+
+function renderRailRoots() {
+  const r = state.rail;
+  const box = $("#driveList");
+  if (!box) return;
+  const title = $("#railDrivesTitle");
+  if (title) title.textContent = "Drives · " + (r.name || r.host);
+  if (r.busy) {
+    box.innerHTML = `<p class="fine" style="padding:6px 8px">Reading shared folders from ${esc(r.name || r.host)}…</p>`;
+    return;
+  }
+  if (r.error) {
+    box.innerHTML = `<p class="fine error" style="padding:6px 8px">${esc(r.name || r.host)}: ${esc(r.error)}</p>
+      <div class="mini-actions" style="padding:0 8px 6px">
+        <button class="btn small" data-railwake="${esc(r.name)}">${svg("power")} Wake</button>
+        <button class="btn small" data-railretry>Retry</button>
+      </div>`;
+    return;
+  }
+  const roots = r.roots || [];
+  box.innerHTML = roots.map(s => `
+    <button class="drive plain" data-rhost="${esc(r.host)}" data-rpath="${esc(s.path)}" title="Browse ${esc(s.path)}">
+      <span class="d-icon">${svg("folder")}</span>
+      <span class="d-text"><b>${esc(s.name)}</b><i>${s.total ? fmtBytes(s.free) + " free of " + fmtBytes(s.total) : esc(s.path)}</i></span>
+    </button>`).join("") || `<p class="fine" style="padding:6px 8px">That PC shares no folders yet. Add them on its Drives tab.</p>`;
+}
+
+function openRailDrive(host, path) {
+  renderPeer(state.status);
+  const sel = $("#peerFromSel");
+  if (sel && Array.from(sel.options).some(o => o.value === host)) sel.value = host;
+  state.peer.from = sel ? sel.value : host;
+  state.peer.items = [];
+  state.peer.sel.clear();
+  state.peer.fromPath = path;
+  updatePeerUi();
+  openPeerDialog("from", path);
+}
+
 function renderRailDrives(st) {
+  if (state.rail.sel !== "local") {
+    renderRailRoots();
+    return;
+  }
+  const title = $("#railDrivesTitle");
+  if (title) title.textContent = "Drives";
   const items = (st.disks || []).map(d => {
     const shared = (st.sources || []).some(s => norm(s.path) === norm(d.name + "\\") || norm(s.path).startsWith(norm(d.name + "\\")));
-    return `<button class="drive" data-drive="${esc(d.name)}" title="${shared ? "Browse" : "Echo in Drives tab"}">
-      <span class="d-icon">${svg("hdd")}</span>
-      <span class="d-text"><b>${esc(d.label || "Local Disk")} (${esc(d.name)})</b><i>${fmtBytes(d.free)} free of ${fmtBytes(d.total)}</i></span>
+    const isDvd = d.type === "dvd";
+    const sub = isDvd
+      ? "DVD drive" + (d.total ? " · " + fmtBytes(d.free) + " free of " + fmtBytes(d.total) : " · no disc")
+      : fmtBytes(d.free) + " free of " + fmtBytes(d.total);
+    return `<button class="drive" data-drive="${esc(d.name)}" title="${isDvd ? "DVD drive" : shared ? "Browse" : "Echo in Drives tab"}">
+      <span class="d-icon">${svg(isDvd ? "disc" : "hdd")}</span>
+      <span class="d-text"><b>${esc(d.label || (isDvd ? "DVD" : "Local Disk"))} (${esc(d.name)})</b><i>${sub}</i></span>
       <span class="d-bar"><i class="${d.pct >= 90 ? "hot" : ""}" style="width:${d.pct}%"></i></span>
     </button>`;
   });
@@ -322,7 +443,7 @@ function renderHome(st, phoneUrl) {
     `<div class="net-row"><span>${k}</span><code>${esc(v)}</code></div>`).join("");
 
   $("#quickSources").innerHTML = (st.sources || []).map(s =>
-    `<button class="chip" data-source="${esc(s.path)}">${svg("folder")} ${esc(s.name)}</button>`).join("");
+    `<button class="chip${s.exists ? "" : " off"}" data-source="${esc(s.path)}" title="${s.exists ? "Open" : "Not connected right now"}">${svg("folder")} ${esc(s.name)}</button>`).join("");
 }
 function setRing(ringSel, textSel, pct) {
   pct = Math.max(0, Math.min(100, pct || 0));
@@ -340,7 +461,7 @@ function fmtUptime(sec) {
 }
 
 /* ---------------------------------------------------------------- views */
-const VIEWS = ["home", "files", "media", "drives", "devices"];
+const VIEWS = ["home", "files", "twin", "media", "drives", "devices", "printers", "tools", "install"];
 function setView(name, push = true) {
   if (!VIEWS.includes(name)) name = "home";
   state.view = name;
@@ -359,9 +480,27 @@ function setView(name, push = true) {
     $("#mediaWhere").textContent = state.media.items.length
       ? `${state.media.items.length} items from ${state.media.name}`
       : "Scan a drive to collect photos, videos and audio in one wall.";
+    renderDlna(state.status);
+    if (!state.media.items.length && !state.media.busy) scanMedia();
   }
+  if (name === "twin") twinInit();
   if (name === "drives" && state.status) renderDrivesView(state.status);
   if (name === "devices" && state.status) renderDevices(state.status);
+  if (name === "devices") {
+    renderLan();
+    if (!state.lan && !state.lanBusy) scanLan();
+  }
+  if (name === "printers") {
+    if (state.status) $("#printerHost").textContent = state.status.host || "this PC";
+    renderPrinters();
+    if (!state.printers) loadPrinters();
+  }
+  if (name === "tools") {
+    if (state.status) $("#toolHost").textContent = state.status.host || "this PC";
+    renderSysinfo();
+    loadSysinfo();
+  }
+  if (name === "install") initInstall(state.status || {});
 }
 
 /* ---------------------------------------------------------------- files */
@@ -369,7 +508,17 @@ function openSource(src) {
   openPath(src.path, src.name);
 }
 
+function deadSource(path) {
+  const p = norm(path).replace(/[\\/]+$/, "");
+  return (state.status?.sources || []).find(s => !s.exists && norm(s.path).replace(/[\\/]+$/, "") === p) || null;
+}
+
 async function openPath(path, name = "") {
+  const dead = deadSource(path);
+  if (dead) {
+    toast(`${dead.name} is not connected — plug the drive in, then reopen.`, true);
+    return;
+  }
   state.loading = true;
   try {
     const data = await api("/api/fs/list?path=" + enc(path));
@@ -377,6 +526,8 @@ async function openPath(path, name = "") {
     state.root = data.root;
     state.rootName = data.rootName || name || data.root;
     state.entries = data.entries || [];
+    state.selected.clear();
+    updateSelBar();
     state.search = "";
     $("#searchInput").value = "";
     localStorage.setItem("hn.path", state.path);
@@ -426,14 +577,17 @@ function renderFiles() {
   $("#fileGrid").hidden = state.layout !== "grid" || rows.length === 0;
   $("#listBtn").classList.toggle("is-active", state.layout === "list");
   $("#gridBtn").classList.toggle("is-active", state.layout === "grid");
+  updateSelBar();
   if (!rows.length) return;
 
   if (state.layout === "list") {
     $("#fileList").innerHTML = `
-      <div class="ft-head"><span>Name</span><span>Size</span><span>Modified</span><span></span></div>` +
+      <div class="ft-head"><label class="ft-check"><input type="checkbox" id="selAll" title="Select all in this folder"></label><span>Name</span><span>Size</span><span>Modified</span><span></span></div>` +
       rows.map(e => {
         const k = kindOf(e);
-        return `<div class="ft-row" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-name="${esc(e.name)}">
+        const sel = state.selected.has(e.path);
+        return `<div class="ft-row ${sel ? "is-selected" : ""}" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-name="${esc(e.name)}">
+          <label class="ft-check"><input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}></label>
           <div class="ft-name">
             <span class="f-ico ${k}">${svg(ICON[k])}</span>
             <button data-open="${esc(e.path)}" data-kind="${e.dir ? "dir" : "file"}">${esc(e.name)}</button>
@@ -450,10 +604,12 @@ function renderFiles() {
   } else {
     $("#fileGrid").innerHTML = rows.map(e => {
       const k = kindOf(e);
+      const sel = state.selected.has(e.path);
       const thumb = k === "img"
         ? `<img src="${fileUrl(e.path)}" alt="" loading="lazy">`
         : svg(ICON[k]);
-      return `<div class="f-tile" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-name="${esc(e.name)}">
+      return `<div class="f-tile ${sel ? "is-selected" : ""}" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-name="${esc(e.name)}">
+        <label class="ft-check t-select"><input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}></label>
         <div class="thumb${k === "img" ? "" : " f-ico " + k}">${thumb}</div>
         <button class="t-name" data-open="${esc(e.path)}" data-kind="${e.dir ? "dir" : "file"}">${esc(e.name)}</button>
         <span class="t-meta">${e.dir ? "Folder" : fmtBytes(e.size)} · ${fmtDate(e.mtime)}</span>
@@ -465,6 +621,164 @@ function renderFiles() {
       </div>`;
     }).join("");
   }
+  syncSelAll();
+}
+
+function selectedEntries() {
+  return state.entries.filter(e => state.selected.has(e.path));
+}
+
+function updateSelBar() {
+  const n = state.selected.size;
+  const bar = $("#selBar");
+  if (!bar) return;
+  bar.hidden = n === 0;
+  $("#selCount").textContent = n + " selected";
+  const one = n === 1 ? selectedEntries()[0] : null;
+  $("#selViewBtn").hidden = !one;
+  $("#selViewBtn").textContent = one && one.dir ? "Open" : "View";
+  $("#selRenameBtn").hidden = !one;
+}
+
+function viewSelected() {
+  const e = selectedEntries()[0];
+  if (!e) return;
+  if (e.dir) openPath(e.path);
+  else preview(e);
+}
+
+function renameSelected() {
+  const e = selectedEntries()[0];
+  if (e) renameEntry(e);
+}
+
+function syncSelAll() {
+  const all = $("#selAll");
+  if (!all) return;
+  const vis = visibleEntries().map(e => e.path);
+  const on = vis.filter(p => state.selected.has(p)).length;
+  all.checked = vis.length > 0 && on === vis.length;
+  all.indeterminate = on > 0 && on < vis.length;
+}
+
+function paintSelection() {
+  $$("[data-select]").forEach(box => {
+    const row = box.closest("[data-path]");
+    const on = state.selected.has(box.dataset.select);
+    box.checked = on;
+    if (row) row.classList.toggle("is-selected", on);
+  });
+  updateSelBar();
+  syncSelAll();
+}
+
+function selectAllVisible(on) {
+  visibleEntries().forEach(e => {
+    if (on) state.selected.add(e.path);
+    else state.selected.delete(e.path);
+  });
+  paintSelection();
+}
+
+async function deleteSelected() {
+  const paths = Array.from(state.selected);
+  if (!paths.length) return;
+  const ok = await askConfirm({
+    title: `Delete ${paths.length} selected item${paths.length === 1 ? "" : "s"}?`,
+    text: "They are removed from disk and this cannot be undone. Shared roots are skipped.",
+    ok: "Delete",
+  });
+  if (!ok) return;
+  let done = 0;
+  const fails = [];
+  for (const p of paths) {
+    try { await api("/api/fs/delete", { path: p }); done++; }
+    catch (e) { fails.push(e.message); }
+  }
+  state.selected.clear();
+  toast(fails.length
+    ? `Deleted ${done}, ${fails.length} failed: ${fails[0]}`
+    : `Deleted ${done} item${done === 1 ? "" : "s"}`, fails.length > 0);
+  await openPath(state.path);
+}
+
+async function openDest(mode) {
+  if (!state.selected.size) return;
+  state.dest = { mode, path: state.path, root: state.root };
+  $("#destTitle").textContent = mode === "copy" ? "Copy selected items to…" : "Move selected items to…";
+  $("#destGoBtn").textContent = mode === "copy" ? "Copy here" : "Move here";
+  $("#destRootSel").innerHTML = (state.status?.sources || [])
+    .filter(s => s.exists).map(s => `<option value="${esc(s.path)}">${esc(s.name)}</option>`).join("");
+  $("#destDialog").showModal();
+  await loadDest(state.path);
+}
+
+async function loadDest(path) {
+  try {
+    const d = await api("/api/fs/list?path=" + enc(path));
+    state.dest.path = d.path;
+    state.dest.root = d.root;
+    $("#destPath").textContent = d.path;
+    $("#destRootSel").value = d.root;
+    const dirs = (d.entries || []).filter(e => e.dir);
+    $("#destList").innerHTML = dirs.map(e =>
+      `<button type="button" class="dest-row" data-dest="${esc(e.path)}">${svg("folder")}<span>${esc(e.name)}</span>${svg("chev-r")}</button>`
+    ).join("") || `<p class="fine">No subfolders here — you can use this folder.</p>`;
+    $("#destUp").disabled = !d.root || norm(d.path) === norm(d.root) || !norm(d.path).startsWith(norm(d.root));
+  } catch (e) { toast(e.message, true); }
+}
+
+async function runTransfer() {
+  const d = state.dest;
+  if (!d) return;
+  const paths = Array.from(state.selected);
+  const btn = $("#destGoBtn");
+  btn.disabled = true;
+  try {
+    const r = await api(d.mode === "copy" ? "/api/fs/copy" : "/api/fs/move", { paths, dest: d.path });
+    const n = (r.done || []).length;
+    const verb = d.mode === "copy" ? "Copied" : "Moved";
+    if ((r.errors || []).length) toast(`${verb} ${n}, ${r.errors.length} skipped: ${r.errors[0]}`, true);
+    else toast(`${verb} ${n} item${n === 1 ? "" : "s"}`);
+    state.selected.clear();
+    $("#destDialog").close();
+    await openPath(state.path);
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
+}
+
+function closeCtx() {
+  const m = $("#ctxMenu");
+  if (m) m.hidden = true;
+}
+
+function openCtx(x, y) {
+  const menu = $("#ctxMenu");
+  const sel = selectedEntries();
+  const one = sel.length === 1 ? sel[0] : null;
+  const many = sel.length > 1 ? ` <small>${sel.length} items</small>` : "";
+  const items = [];
+  if (one) {
+    items.push(`<button class="ctx-item" data-ctx="view">${svg(one.dir ? "folder" : "file")} ${one.dir ? "Open folder" : "View"}</button>`);
+    items.push(`<button class="ctx-item" data-ctx="rename">${svg("pencil")} Rename</button>`);
+    if (!one.dir) {
+      items.push(`<a class="ctx-item" href="${fileUrl(one.path, false)}" download>${svg("download")} Download</a>`);
+    }
+    items.push(`<div class="ctx-sep"></div>`);
+  }
+  if (sel.length) {
+    items.push(`<button class="ctx-item" data-ctx="copy">${svg("copy")} Copy${many}</button>`);
+    items.push(`<button class="ctx-item" data-ctx="move">${svg("move")} Move${many}</button>`);
+    items.push(`<button class="ctx-item danger" data-ctx="delete">${svg("trash")} Delete${many}</button>`);
+  } else {
+    items.push(`<button class="ctx-item" data-ctx="newfolder">${svg("plus")} New folder</button>`);
+    items.push(`<button class="ctx-item" data-ctx="selectall">${svg("list")} Select all</button>`);
+  }
+  menu.innerHTML = items.join("");
+  menu.hidden = false;
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.max(6, Math.min(x, innerWidth - r.width - 8)) + "px";
+  menu.style.top = Math.max(6, Math.min(y, innerHeight - r.height - 8)) + "px";
 }
 
 function renderCrumbs() {
@@ -518,14 +832,29 @@ async function deleteEntry(entry) {
 }
 
 /* ---------------------------------------------------------------- preview */
-async function preview(entry) {
+function isSelfHost(host) {
+  if (!host) return true;
+  const st = state.status || {};
+  const h = String(host).toLowerCase();
+  return h === String(st.ip || "").toLowerCase() ||
+    h === String(st.host || "").toLowerCase() ||
+    (st.ips || []).some(x => String(x).toLowerCase() === h);
+}
+
+function twinFileUrl(host, path, inline) {
+  if (isSelfHost(host)) return fileUrl(path, inline);
+  return `/api/peer/file?host=${enc(host)}&path=${enc(path)}` + (inline ? "&inline=1" : "");
+}
+
+async function preview(entry, host = "") {
   const k = kindOf(entry);
+  const self = isSelfHost(host);
   $("#pvName").textContent = entry.name;
   $("#pvMeta").textContent = `${entry.dir ? "Folder" : fmtBytes(entry.size)} · ${fmtDate(entry.mtime)}`;
-  $("#pvDownload").href = fileUrl(entry.path, false);
+  $("#pvDownload").href = twinFileUrl(host, entry.path, false);
   $("#pvDownload").style.display = entry.dir ? "none" : "";
   const body = $("#pvBody");
-  const url = fileUrl(entry.path, true);
+  const url = twinFileUrl(host, entry.path, true);
 
   if (k === "img") {
     body.innerHTML = `<img src="${url}" alt="${esc(entry.name)}">`;
@@ -538,14 +867,16 @@ async function preview(entry) {
   } else if (TEXT_EXT.has((entry.ext || "").toLowerCase())) {
     body.innerHTML = `<pre>Loading…</pre>`;
     try {
-      const t = await api("/api/fs/text?path=" + enc(entry.path));
+      const t = await api(self
+        ? "/api/fs/text?path=" + enc(entry.path)
+        : "/api/peer/text?host=" + enc(host) + "&path=" + enc(entry.path));
       body.innerHTML = `<pre>${esc(t.text)}${t.truncated ? "\n\n… truncated preview" : ""}</pre>`;
     } catch (e) {
       body.innerHTML = `<div class="pv-none">${svg("file")}<b>No preview</b><a href="${url}">Open file</a></div>`;
     }
   } else {
     body.innerHTML = `<div class="pv-none">${svg(ICON[k] || "file")}<b>No inline preview</b>
-      <span>${esc(entry.name)}</span><a href="${fileUrl(entry.path, false)}">Download instead</a></div>`;
+      <span>${esc(entry.name)}</span><a href="${twinFileUrl(host, entry.path, false)}">Download instead</a></div>`;
   }
   $("#previewDialog").showModal();
 }
@@ -622,41 +953,92 @@ function mediaKindOf(ext) {
   return "";
 }
 
-async function scanMedia() {
-  if (state.media.busy) return;
+function mediaMeta() {
   const sel = $("#mediaRootSel");
   const root = (sel && sel.value) || state.root ||
-    (state.status?.sources || []).find(s => s.exists)?.path;
-  if (!root) { toast("Add a shared drive first", true); return; }
-  state.media.busy = true;
-  const btn = $("#scanBtn");
-  btn.disabled = true;
-  const name = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text
+    (state.status?.sources || []).find(s => s.exists)?.path || "";
+  const name = sel && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]
+    ? sel.options[sel.selectedIndex].text
     : (state.root ? state.rootName : root);
-  state.media.root = root;
-  state.media.name = name;
-  $("#mediaWhere").textContent = `Scanning ${name}…`;
+  return { root, name };
+}
+
+async function scanMedia(meta) {
+  const m = meta || mediaMeta();
+  if (!m.root) { toast("Add a shared drive first", true); return; }
+  if (state.media.busy) { state.media.pending = m; return; }
+  await runMediaScan(m);
+}
+
+async function runMediaScan(meta) {
+  const token = ++state.media.token;
+  const btn = $("#scanBtn");
+  state.media.busy = true;
+  state.media.root = meta.root;
+  state.media.name = meta.name || meta.root;
+  state.media.items = [];
+  $("#mediaGrid").innerHTML = "";
+  $("#mediaEmpty").hidden = true;
+  $("#mediaWhere").textContent = `Scanning ${state.media.name}…`;
   $("#mediaGrid").classList.add("scanning");
+  btn.disabled = true;
   try {
-    const data = await api("/api/media?root=" + enc(root) + "&kind=all");
+    const data = await api("/api/media?root=" + enc(meta.root) + "&kind=all&limit=" + (state.mediaLimit || 400));
+    if (token !== state.media.token) return;
     state.media.items = data.items || [];
-    $("#mediaWhere").textContent = state.media.items.length
-      ? `${state.media.items.length} media items found in ${name}`
-      : `No photos, videos or audio found in ${name} — try another drive`;
+    if (!state.media.items.length) {
+      $("#mediaWhere").textContent =
+        `No photos, videos or audio found in ${state.media.name} — try another drive`;
+    }
     renderMedia();
   } catch (e) {
-    toast(e.message, true);
-    $("#mediaWhere").textContent = "Scan failed. Pick a shared drive above.";
+    if (token !== state.media.token) return;
+    if (e instanceof TypeError && !meta.retried) {
+      $("#mediaWhere").textContent = `Reconnecting to ${state.media.name}…`;
+      setTimeout(() => {
+        if (!state.media.busy && !state.media.pending) runMediaScan({ ...meta, retried: true });
+      }, 800);
+      return;
+    }
+    const msg = e instanceof TypeError
+      ? "could not reach the hub — check it is running, then scan again"
+      : e.message;
+    state.media.items = [];
+    $("#mediaWhere").textContent = `Could not scan ${state.media.name}: ${msg}`;
+    $("#mediaEmptyTitle").textContent = "Scan failed";
+    $("#mediaEmptyText").textContent = msg;
+    $("#mediaEmpty").hidden = false;
+    toast("Scan failed: " + msg, true);
   } finally {
     state.media.busy = false;
     btn.disabled = false;
     $("#mediaGrid").classList.remove("scanning");
+    const next = state.media.pending;
+    state.media.pending = null;
+    if (next) runMediaScan(next);
   }
 }
 
-function renderMedia() {
-  const items = state.media.items.filter(it =>
+function switchMediaRoot() {
+  const meta = mediaMeta();
+  if (!meta.root) { toast("Add a shared drive first", true); return; }
+  state.media.token++;
+  state.media.items = [];
+  state.media.root = meta.root;
+  state.media.name = meta.name;
+  $("#mediaGrid").innerHTML = "";
+  $("#mediaEmpty").hidden = true;
+  $("#mediaWhere").textContent = `Scanning ${meta.name}…`;
+  scanMedia(meta);
+}
+
+function mediaVisible() {
+  return state.media.items.filter(it =>
     state.media.kind === "all" || mediaKindOf((it.ext || "").toLowerCase()) === state.media.kind);
+}
+
+function renderMedia() {
+  const items = mediaVisible();
   $("#mediaEmpty").hidden = items.length > 0;
   if (items.length) {
     $("#mediaWhere").textContent = items.length > 240
@@ -670,13 +1052,20 @@ function renderMedia() {
       $("#mediaEmptyText").textContent = `${state.media.name} returned no ${label}. Pick another drive above and scan again.`;
     }
   }
-  $("#mediaGrid").innerHTML = items.slice(0, 240).map(it => {
+  $("#mediaGrid").innerHTML = items.slice(0, 240).map((it, idx) => {
     const ext = (it.ext || "").toLowerCase();
     const kind = MEDIA_ICON(ext);
-    const body = kind === "photo"
-      ? `<img src="${fileUrl(it.path)}" alt="" loading="lazy">`
-      : `<div class="m-fallback">${svg(kind === "video" ? "video" : "audio", "i big")}</div>`;
-    return `<div class="m-tile" data-media="${esc(it.path)}" data-name="${esc(it.name)}" data-size="${it.size}" data-mtime="${it.mtime}" data-ext="${esc(ext)}">
+    let body;
+    if (kind === "photo") {
+      body = `<img class="m-art" src="${fileUrl(it.path)}" alt="" loading="lazy">`;
+    } else if (kind === "video") {
+      body = `<div class="m-fallback">${svg("video", "i big")}</div><span class="m-play">${svg("play")}</span>`;
+    } else {
+      body = `<div class="m-fallback">${svg("audio", "i big")}</div>
+        <img class="m-art" loading="lazy" src="/api/art?path=${enc(it.path)}" alt=""
+             onerror="this.remove()">`;
+    }
+    return `<div class="m-tile" data-idx="${idx}" data-media="${esc(it.path)}" data-ext="${esc(ext)}">
       ${body}<span class="m-kind">${kind === "photo" ? "Photo" : kind === "video" ? "Video" : "Audio"}</span>
       <span class="m-cap">${esc(it.name)}</span>
     </div>`;
@@ -686,6 +1075,432 @@ function MEDIA_ICON(ext) {
   if (KIND.img.has(ext)) return "photo";
   if (KIND.vid.has(ext)) return "video";
   return "audio";
+}
+
+async function deepScanMedia() {
+  const meta = mediaMeta();
+  if (!meta.root) { toast("Add a shared drive first", true); return; }
+  state.mediaLimit = 1500;
+  toast("Deep scan running — this can take a while on big drives");
+  await runMediaScan(meta);
+}
+
+/* ---------------------------------------------------------------- player */
+function openPlayer(path) {
+  const items = mediaVisible();
+  let idx = items.findIndex(x => x.path === path);
+  if (idx < 0) return;
+  state.player.items = items;
+  state.player.idx = idx;
+  showPlayerItem();
+  const dlg = $("#playerDialog");
+  if (!dlg.open) dlg.showModal();
+}
+
+function stopSlideshow() {
+  if (state.player.timer) {
+    clearInterval(state.player.timer);
+    state.player.timer = null;
+  }
+  const btn = $("#mpPlay");
+  if (btn) btn.innerHTML = `${svg("play")} Slideshow`;
+}
+
+function showPlayerItem(keepTimer = false) {
+  const it = state.player.items[state.player.idx];
+  if (!it) return;
+  if (!keepTimer) stopSlideshow();
+  const ext = (it.ext || "").toLowerCase();
+  const kind = mediaKindOf(ext);
+  const url = fileUrl(it.path);
+  $("#mpName").textContent = it.name;
+  $("#mpMeta").textContent = `${kind || "file"} · ${fmtBytes(it.size)} · ${fmtDate(it.mtime)}`;
+  $("#mpDownload").href = fileUrl(it.path, false);
+  const stage = $("#mpStage");
+  if (kind === "photo") {
+    stage.innerHTML = `<img src="${url}" alt="${esc(it.name)}">`;
+  } else if (kind === "video") {
+    stage.innerHTML = `<video src="${url}" controls autoplay playsinline preload="metadata"
+      x-webkit-airplay="allow" x5-playsinline webkit-playsinline></video>`;
+  } else {
+    stage.innerHTML = `<div class="mp-audio">
+      <img id="mpArt" src="/api/art?path=${enc(it.path)}" alt="" onerror="this.classList.add('hidden')">
+      <audio src="${url}" controls autoplay></audio>
+      <button class="btn small" id="mpArtFind">Can’t find the cover? Search online</button>
+    </div>`;
+    const find = $("#mpArtFind");
+    if (find) find.addEventListener("click", () => openArtSearch());
+  }
+  $("#mpPos").textContent = `${state.player.idx + 1} / ${state.player.items.length}`;
+  $("#mpPrev").disabled = state.player.items.length < 2;
+  $("#mpNext").disabled = state.player.items.length < 2;
+  $("#mpPlay").disabled = kind !== "photo";
+  const base = it.name.replace(/\.[^.]+$/, "");
+  state.player.query = base;
+  setArtSearchQuery(base);
+  api("/api/art?meta=1&path=" + enc(it.path)).then(m => {
+    const q = m.query || [m.artist, m.album || m.title].filter(Boolean).join(" ") || base;
+    state.player.query = q;
+    setArtSearchQuery(q);
+  }).catch(() => {});
+}
+
+function setArtSearchQuery(q) {
+  $("#mpArtSearch").href = "https://www.google.com/search?tbm=isch&q=" +
+    enc((q || $("#mpName").textContent) + " album cover");
+}
+
+function openArtSearch() {
+  window.open($("#mpArtSearch").href, "_blank", "noopener");
+}
+
+function playerStep(delta) {
+  if (!state.player.items.length) return;
+  state.player.idx = (state.player.idx + delta + state.player.items.length) % state.player.items.length;
+  showPlayerItem();
+}
+
+function toggleSlideshow() {
+  if (state.player.timer) { stopSlideshow(); return; }
+  const it = state.player.items[state.player.idx];
+  if (!it || mediaKindOf((it.ext || "").toLowerCase()) !== "photo") return;
+  state.player.timer = setInterval(() => {
+    const cur = state.player.items[state.player.idx];
+    if (!cur || mediaKindOf((cur.ext || "").toLowerCase()) !== "photo") return stopSlideshow();
+    state.player.idx = (state.player.idx + 1) % state.player.items.length;
+    showPlayerItem(true);
+  }, 5000);
+  $("#mpPlay").innerHTML = `${svg("x")} Stop`;
+}
+
+/* ---------------------------------------------------------------- dlna */
+function renderDlna(st) {
+  const badge = $("#dlnaBadge");
+  if (!badge) return;
+  const d = (st && st.dlna) || {};
+  badge.textContent = d.enabled ? "Running" : "Off";
+  badge.className = "badge" + (d.enabled ? " good" : "");
+  const toggle = $("#dlnaToggle");
+  if (toggle) toggle.textContent = d.enabled ? "Disable" : "Enable";
+  const hint = $("#dlnaHint");
+  if (hint) {
+    hint.textContent = d.enabled
+      ? `On your TV open Sources / Media servers → “${d.name || "HomeNAS"}”. Works with Samsung & LG TVs, Android TV, PS5/Xbox and VLC (${d.host || location.hostname}:${d.port || location.port}).`
+      : "Turn the media server on so TVs and consoles on this Wi-Fi can browse Photos, Music and Videos straight from your drives.";
+  }
+  const note = $("#dlnaNote");
+  if (note) note.textContent = d.ssdp ? "" : (d.error ? "SSDP: " + d.error : "");
+}
+
+async function toggleDlna() {
+  const on = !!(state.status && state.status.dlna && state.status.dlna.enabled);
+  try {
+    const r = await api("/api/dlna", { enabled: !on });
+    if (state.status) state.status.dlna = r;
+    renderDlna(state.status);
+    toast(r.enabled ? "DLNA media server enabled" : "DLNA media server disabled");
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ---------------------------------------------------------------- lan scanner */
+const LAN_KIND = { printer: "printer", pc: "desktop", nas: "hdd", file: "folder", gateway: "cloud", device: "phone" };
+function sameMac(a, b) {
+  return String(a || "").replace(/[^0-9a-f]/gi, "").toUpperCase() ===
+         String(b || "").replace(/[^0-9a-f]/gi, "").toUpperCase();
+}
+
+async function scanLan(force = false) {
+  if (state.lanBusy) return;
+  state.lanBusy = true;
+  const btn = $("#lanScanBtn");
+  if (btn) btn.disabled = true;
+  $("#lanHint").textContent = "Scanning the LAN… ping sweep + ARP + service ports (about 5–10 seconds).";
+  $("#lanList").innerHTML = `<p class="fine">Scanning…</p>`;
+  try {
+    state.lan = await api("/api/lan/scan" + (force ? "?force=1" : ""));
+    renderLan();
+  } catch (e) {
+    $("#lanList").innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
+    toast(e.message, true);
+  } finally {
+    state.lanBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderLan() {
+  const d = state.lan;
+  if (!d) return;
+  const wol = state.status ? (state.status.devices || []).filter(x => x.mac) : [];
+  const rows = d.hosts.map(h => {
+    const match = wol.find(w => sameMac(w.mac, h.mac));
+    const web = h.ports.includes(631) || h.ports.includes(80) || h.ports.includes(443) || h.ports.includes(8090);
+    const make = (h.vendor || "").trim();
+    const kindLabel = make || h.kind;
+    return `<div class="lan-row${h.paired ? " is-paired" : ""}${h.away ? " is-away" : ""}">
+      <span class="dot${h.away ? "" : " on"}"></span>
+      <span class="lan-name"><b>${esc(h.hostname || h.name)}${h.paired ? ` <span class="pair-tag">paired${h.away ? " · offline" : ""}</span>` : ""}</b><i>${esc(h.ip)}${h.mac ? " · " + esc(h.mac) : ""}</i></span>
+      <span class="lan-kind" title="${esc((make ? make + " · " : "") + h.kind)}">${svg(LAN_KIND[h.kind] || "phone")}<span class="lan-make">${esc(kindLabel)}</span></span>
+      <span class="lan-ports">${h.ports.length ? h.ports.join(" · ") : "—"}</span>
+      <span class="lan-act">
+        ${h.this ? `<span class="fine">this PC</span>` : `
+          ${match ? `<button class="btn small" data-wake="${esc(match.name)}">${svg("power")} Wake</button>` : ""}
+          ${web ? `<a class="btn small" href="http://${esc(h.ip)}${h.ports.includes(631) && !h.ports.includes(80) ? ":631" : ""}" target="_blank" rel="noopener">Open</a>` : ""}
+          <button class="btn small" data-copyip="${esc(h.ip)}">Copy IP</button>`}
+      </span>
+    </div>`;
+  }).join("");
+  $("#lanList").innerHTML = rows || `<p class="fine">No devices answered. Check the Wi-Fi / LAN, then scan again.</p>`;
+  $("#lanHint").textContent = `Subnet ${d.subnet || "—"} · ${d.hosts.length} device(s) · scanned ${new Date(d.scanned * 1000).toLocaleTimeString()}`;
+  if (state.status) renderPeer(state.status);
+}
+
+/* ---------------------------------------------------------------- printers */
+async function loadPrinters(force = false) {
+  if (state.printersBusy) return;
+  state.printersBusy = true;
+  const btn = $("#printerScanBtn");
+  if (btn) btn.disabled = true;
+  $("#printerCards").innerHTML = `<p class="fine">Looking for network printers…</p>`;
+  try {
+    state.printers = await api("/api/printers" + (force ? "?force=1" : ""));
+    renderPrinters();
+  } catch (e) {
+    $("#printerCards").innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
+    toast(e.message, true);
+  } finally {
+    state.printersBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderPrinters() {
+  const box = $("#printerCards");
+  if (!box) return;
+  const list = (state.printers && state.printers.printers) || [];
+  if (!list.length) {
+    box.innerHTML = `<article class="dev-card"><div class="dev-top"><span class="dev-name">${svg("printer")}<b>No printer found yet</b></span></div>
+      <span class="dev-meta">Look for “Brother DCP-T820DW” with IPP on port 631. Press “Find printers”, or open this page while the printer is awake.</span></article>`;
+    return;
+  }
+  box.innerHTML = list.map(p => `
+    <article class="dev-card">
+      <div class="dev-top">
+        <span class="dev-name">${svg("printer")}<b>${esc(p.model || p.name)}</b></span>
+        <span class="state ${p.state === "idle" || p.state === "ready" ? "on" : "off"}">${esc(p.state)}</span>
+      </div>
+      <span class="dev-meta">${esc(p.ip)}${p.mac ? " · " + esc(p.mac) : ""}${p.ipp ? " · IPP" : ""}${p.raw ? " · RAW 9100" : ""}${p.reasons ? " · " + esc(p.reasons) : ""}</span>
+      <div class="dev-actions">
+        <a class="btn small" href="${esc(p.web)}" target="_blank" rel="noopener">Web admin</a>
+        <button class="btn small btn-primary" data-print="${esc(p.model || p.name)}" data-printip="${esc(p.ip)}">Test page</button>
+        <button class="btn small" data-copyip="${esc(p.ip)}">Copy IP</button>
+      </div>
+    </article>`).join("");
+}
+
+function testPrint(name) {
+  askConfirm({
+    title: "Send a test page?",
+    text: `The hub PC will print a short test page on “${name}”. Make sure paper is loaded.`,
+    ok: "Print", danger: false,
+  }).then(ok => {
+    if (!ok) return;
+    toast("Sending test page…");
+    api("/api/printer/test", { name }).then(r => {
+      toast(r.message || "Test page sent");
+    }).catch(e => toast(e.message, true));
+  });
+}
+
+async function scanPage() {
+  const btn = $("#scanPageBtn");
+  btn.disabled = true;
+  $("#scanStatus").textContent = "Scanning — put the page on the glass…";
+  $("#scanResult").innerHTML = "";
+  try {
+    const r = await api("/api/scanner/scan", {});
+    $("#scanStatus").textContent = `${r.name} · ${fmtBytes(r.size)}`;
+    $("#scanResult").innerHTML = `<img src="${fileUrl(r.path)}" alt="Scanned page">
+      <div class="fine">${esc(r.dir)}</div>`;
+    toast("Page scanned into HomeNAS Scans");
+  } catch (e) {
+    $("#scanStatus").textContent = "";
+    $("#scanResult").innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------------------------------------------------------------- tools */
+async function loadSysinfo(force = false) {
+  if (state.sysinfoBusy) return;
+  state.sysinfoBusy = true;
+  try {
+    state.sysinfo = await api("/api/sysinfo" + (force ? "?force=1" : ""));
+    renderSysinfo();
+  } catch (e) {
+    $("#winHealth").innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
+  } finally {
+    state.sysinfoBusy = false;
+  }
+}
+
+function renderSysinfo() {
+  const s = state.sysinfo;
+  if (!s) return;
+  if (s.ok === false) {
+    $("#diskHealth").innerHTML = `<p class="fine error">${esc(s.error || "Windows status unavailable")}</p>`;
+    $("#winHealth").innerHTML = "";
+    $("#winBadge").textContent = "—";
+    return;
+  }
+  const disks = s.disks || [];
+  const vols = s.volumes || [];
+  $("#diskHealth").innerHTML = disks.map(d => {
+    const gb = d.size ? (d.size / 1073741824).toFixed(1) + " GB" : "";
+    const ok = String(d.health).toLowerCase() === "healthy";
+    return `<div class="kv-row"><span class="dot ${ok ? "on" : ""}"></span>
+      <span class="kv-name"><b>${esc(d.name || "Disk")}</b><i>${esc(d.media || "")} ${gb} · ${esc(d.status || "")}</i></span>
+      <span class="badge ${ok ? "good" : ""}">${esc(d.health || "?")}</span></div>`;
+  }).join("") || `<p class="fine">No physical disks reported.</p>`;
+  $("#diskHealth").innerHTML += vols.map(v => `
+    <div class="kv-row"><span class="dot ${String(v.health).toLowerCase() === "healthy" ? "on" : ""}"></span>
+      <span class="kv-name"><b>${esc(v.letter)}: ${esc(v.label || v.fs || "volume")}</b>
+        <i>${fmtBytes(v.free)} free of ${fmtBytes(v.size)}</i></span>
+      <span class="badge">${esc(v.fs || "")}</span></div>`).join("");
+  $("#diskNote").textContent = new Date((s.scanned || 0) * 1000).toLocaleTimeString();
+
+  const def = s.defender;
+  const errs = s.deviceErrors || [];
+  const rows = [];
+  if (def) {
+    rows.push(`<div class="kv-row"><span class="dot ${def.rt ? "on" : ""}"></span>
+      <span class="kv-name"><b>Defender</b><i>Real-time ${def.rt ? "on" : "off"} · signatures ${esc(String(def.sig || "—").slice(0, 16))}</i></span>
+      <span class="badge ${def.av ? "good" : ""}">${def.av ? "On" : "Off"}</span></div>`);
+  }
+  rows.push(`<div class="kv-row"><span class="dot ${s.pendingReboot ? "" : "on"}"></span>
+    <span class="kv-name"><b>Pending reboot</b><i>${s.pendingReboot ? "Restart to finish updates / repairs" : "Nothing waiting"}</i></span>
+    <span class="badge ${s.pendingReboot ? "" : "good"}">${s.pendingReboot ? "Yes" : "No"}</span></div>`);
+  (s.bitlocker || []).forEach(b => rows.push(`<div class="kv-row"><span class="dot on"></span>
+    <span class="kv-name"><b>${esc(b.mount || "Drive")}</b><i>BitLocker</i></span>
+    <span class="badge">${esc(b.status || "")}</span></div>`));
+  rows.push(`<div class="kv-row"><span class="dot ${errs.length ? "" : "on"}"></span>
+    <span class="kv-name"><b>Device errors</b><i>${errs.length ? esc(errs.join(", ")) : "No devices in error state"}</i></span>
+    <span class="badge ${errs.length ? "" : "good"}">${errs.length}</span></div>`);
+  $("#winHealth").innerHTML = rows.join("");
+  const bad = errs.length || s.pendingReboot;
+  const badge = $("#winBadge");
+  badge.textContent = bad ? "Needs attention" : "Healthy";
+  badge.className = "badge" + (bad ? "" : " good");
+}
+
+async function runSpeedTest() {
+  const out = $("#speedResult");
+  out.textContent = "Downloading 8 MB…";
+  const started = performance.now();
+  try {
+    const r = await fetch("/api/speedtest?kb=8192", { cache: "no-store" });
+    const buf = await r.arrayBuffer();
+    const secs = (performance.now() - started) / 1000;
+    const mbps = (buf.byteLength * 8 / 1e6) / secs;
+    out.textContent = `${mbps.toFixed(0)} Mbps · 8 MB in ${secs.toFixed(1)} s`;
+  } catch (e) {
+    out.textContent = "Speed test failed: " + e.message;
+  }
+}
+
+/* ---------------------------------------------------------------- install */
+function drawQrInto(sel, url) {
+  const box = $(sel);
+  if (!box) return;
+  if (typeof qrcode !== "function") {
+    box.innerHTML = `<p class="fine">QR unavailable — open <code>${esc(url)}</code></p>`;
+    return;
+  }
+  const qr = qrcode(0, "M");
+  qr.addData(url);
+  qr.make();
+  box.innerHTML = qr.createSvgTag({ cellSize: 5, margin: 3, scalable: true });
+}
+
+function initInstall(st) {
+  const host = (["localhost", "127.0.0.1", "[::1]"].includes(location.hostname) && st && st.ip)
+    ? st.ip : location.hostname;
+  const url = `${location.protocol}//${host}${location.port ? ":" + location.port : ""}/`;
+  const u = $("#installUrl");
+  if (u) u.textContent = url;
+  drawQrInto("#installQr", url);
+  if (!$("#autoBadge").dataset.loaded) loadAutostart();
+  checkUpdate();
+}
+
+const UPDATE_HIDE = "hn.update.hide";
+
+async function checkUpdate(force = false) {
+  let d;
+  try {
+    d = await api("/api/update" + (force ? "?force=1" : ""));
+  } catch (e) {
+    return;
+  }
+  state.update = d;
+  const ver = "v" + d.current;
+  if ($("#brandVer")) $("#brandVer").textContent = ver;
+  if ($("#verBadge")) $("#verBadge").textContent = ver;
+  if ($("#verLine")) $("#verLine").textContent = `This PC runs HomeNAS ${ver}.`;
+  const banner = $("#updateBanner");
+  if ($("#getUpdateBtn")) {
+    $("#getUpdateBtn").hidden = !d.update || !d.zip;
+    if (d.zip) $("#getUpdateBtn").href = d.zip;
+  }
+  if ($("#verHint")) {
+    $("#verHint").textContent = d.update
+      ? `Newer build ${"v" + d.latest} found on ${d.source}. Download the ZIP, extract it over this folder (keep config and data), then restart HomeNAS.`
+      : `Up to date — this PC runs ${ver}. The newest copy running anywhere on your network becomes the update source for the others.`;
+  }
+  if (!banner) return;
+  const muted = localStorage.getItem(UPDATE_HIDE) === d.latest;
+  if (d.update && !muted) {
+    $("#updateText").textContent =
+      `HomeNAS v${d.latest} is available from ${d.source} — this copy runs ${ver}. Download the ZIP, extract it over this folder (keep config and data), then restart.`;
+    $("#updateGet").href = d.zip || (d.url || "#");
+    banner.hidden = false;
+  } else {
+    banner.hidden = true;
+  }
+}
+
+async function loadAutostart() {
+  const badge = $("#autoBadge");
+  try {
+    const a = await api("/api/autostart");
+    state.autostart = a;
+    badge.dataset.loaded = "1";
+    badge.textContent = a.enabled ? "On" : "Off";
+    badge.className = "badge" + (a.enabled ? " good" : "");
+    $("#autoHint").textContent = a.method + (a.enabled
+      ? " — the hub starts automatically at sign-in / boot."
+      : " — turn it on so the hub is reachable after a reboot (Wake-on-LAN friendly).");
+    $("#autoPath").textContent = a.path || "";
+    $("#autoStartBtn").textContent = a.enabled ? "Disable auto-start" : "Enable auto-start";
+  } catch (e) {
+    badge.textContent = "?";
+  }
+}
+
+async function toggleAutostart() {
+  const on = !!(state.autostart && state.autostart.enabled);
+  try {
+    const r = await api("/api/autostart", { enabled: !on });
+    state.autostart = r;
+    $("#autoBadge").textContent = r.enabled ? "On" : "Off";
+    $("#autoBadge").className = "badge" + (r.enabled ? " good" : "");
+    $("#autoStartBtn").textContent = r.enabled ? "Disable auto-start" : "Enable auto-start";
+    $("#autoHint").textContent = r.method + (r.enabled ? " — starts automatically." : " — disabled.");
+    $("#autoPath").textContent = r.path || "";
+    toast(r.enabled ? "Auto-start enabled" : "Auto-start disabled");
+  } catch (e) { toast(e.message, true); }
 }
 
 /* ---------------------------------------------------------------- drives */
@@ -722,11 +1537,11 @@ function renderDrivesView(st) {
     `<p class="fine">No physical drives were detected. Use “Add folder” to share any directory.</p>`;
 
   $("#sourceList").innerHTML = sources.map(s =>
-    `<div class="source-row">
+    `<div class="source-row${s.exists ? "" : " off"}">
       <span class="d-icon">${svg("folder")}</span>
-      <span class="sr-text"><b>${esc(s.name)}</b><i>${esc(s.path)} · ${fmtBytes(s.free)} free</i></span>
+      <span class="sr-text"><b>${esc(s.name)}</b><i>${s.exists ? esc(s.path) + " · " + fmtBytes(s.free) + " free" : esc(s.path) + " · not connected"}</i></span>
       <span style="display:flex;gap:4px">
-        <button class="icon-btn small" data-browse="${esc(s.path)}" title="Open">${svg("chev-r")}</button>
+        <button class="icon-btn small" data-browse="${esc(s.path)}" title="${s.exists ? "Open" : "Not connected"}">${svg("chev-r")}</button>
         <button class="icon-btn small danger" data-removesource="${esc(s.path)}" title="Remove">${svg("x")}</button>
       </span>
     </div>`).join("") || `<p class="fine">No shared folders yet. Add one above.</p>`;
@@ -776,32 +1591,38 @@ function renderCloud(st) {
 
 /* ---------------------------------------------------------------- devices */
 function renderDevices(st) {
+  const sel = state.rail.sel;
+  const selfMac = ((st.devices || []).find(x => x.name === st.host) || {}).mac || "";
   const cards = [];
-  cards.push(`<article class="dev-card">
+  cards.push(`<article class="dev-card${sel === "local" ? " is-sel" : ""}" data-machine="local" title="Show this PC's shared drives">
     <div class="dev-top">
       <span class="dev-name">${svg("desktop")}<b>${esc(st.host)}</b></span>
       <span class="state on">Online</span>
     </div>
-    <span class="dev-meta">This PC · ${esc(primaryIp(st))} · ${esc(st.os)}</span>
+    <span class="dev-meta">This PC · ${esc(primaryIp(st))}${selfMac ? " · <span>" + esc(selfMac) + "</span>" : ""} · ${esc(st.os)}</span>
     <div class="dev-actions">
       <button class="btn small" data-browse-first>Browse drives</button>
     </div>
   </article>`);
 
   (otherDevices(st)).forEach(d => {
-    cards.push(`<article class="dev-card">
+    cards.push(`<article class="dev-card${sel === d.name ? " is-sel" : ""}" data-machine="${esc(d.name)}" title="Show ${esc(d.name)}'s shared drives">
       <div class="dev-top">
         <span class="dev-name">${svg("desktop")}<b>${esc(d.name)}</b></span>
         <span class="state ${d.online ? "on" : "off"}">${d.online ? "Online" : "Asleep"}</span>
       </div>
-      <span class="dev-meta">${esc(d.mac)}</span>
+      <span class="dev-meta"><span>${esc(d.mac)}</span>${d.ip ? " · " + esc(d.ip) : ""}</span>
       <div class="dev-actions">
         <button class="btn small btn-primary" data-wake="${esc(d.name)}">${svg("power")} Wake</button>
-        <button class="btn small" data-browse-device="${esc(d.name)}">Browse files</button>
+        <button class="btn small" data-remote-files="${esc(d.name)}">${svg("folder")} Files</button>
+        ${d.online ? `
+          <button class="btn small" data-power="restart" data-host="${esc(d.name)}">Restart</button>
+          <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(d.name)}">Shut down</button>` : ""}
       </div>
     </article>`);
   });
   $("#deviceCards").innerHTML = cards.join("");
+  renderPeer(st);
 }
 
 /* ---------------------------------------------------------------- wake */
@@ -810,6 +1631,805 @@ async function wakeDevice(name) {
     const r = await api("/api/wake", { name });
     toast("Magic packet sent to " + ((r.woken || []).join(", ") || name));
   } catch (e) { toast(e.message, true); }
+}
+
+function powerDevice(host, action) {
+  const verb = action === "shutdown" ? "Shut down" : "Restart";
+  askConfirm({
+    title: `${verb} ${host}?`,
+    text: `${host} will ${action === "shutdown" ? "power off" : "restart"} in 10 seconds. Save your work on that PC first. ` +
+          `This uses Windows Remote Shutdown — the hub PC needs an administrator account on ${host}.`,
+    ok: verb, danger: action === "shutdown",
+  }).then(ok => {
+    if (!ok) return;
+    toast(`Asking ${host} to ${action}…`);
+    api("/api/remote/power", { host, action })
+      .then(r => toast(r.message || `${verb} scheduled`))
+      .catch(e => toast(e.message, true));
+  });
+}
+
+function openRemoteFiles(name) {
+  const d = (state.status?.devices || []).find(x => x.name === name);
+  const lan = state.lan && state.lan.hosts;
+  const h = lan && d && (lan.find(x => sameMac(x.mac, d.mac)) || lan.find(x => x.hostname === name));
+  const ip = (h && h.ip) || (d && d.ip) || name;
+  window.open(`http://${ip}:8090/#files`, "_blank", "noopener");
+}
+
+/* ---------------------------------------------------------------- phone storage */
+async function loadPhone() {
+  const box = $("#phoneList");
+  const btn = $("#phoneScanBtn");
+  if (btn) btn.disabled = true;
+  box.innerHTML = `<p class="fine">Looking for a USB phone…</p>`;
+  try {
+    const r = await api("/api/phone");
+    const list = r.devices || [];
+    $("#phoneStatus").textContent = "";
+    box.innerHTML = list.length
+      ? list.map(d => `<div class="kv-row"><span class="dot on"></span>
+          <span class="kv-name"><b>${esc(d.name)}</b><i>${esc(d.type || "portable device")}</i></span>
+          <span class="badge good">Ready</span></div>`).join("")
+      : `<p class="fine">No phone seen yet. Plug in the USB cable, unlock the phone, and choose “File transfer / MTP” on its notification.</p>`;
+  } catch (e) {
+    box.innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function importPhone() {
+  askConfirm({
+    title: "Copy phone files into HomeNAS?",
+    text: "DCIM, Pictures, Download, Movies and Music are copied into “Phone import” inside your first shared folder. " +
+          "A large gallery can take several minutes; keep the cable connected.",
+    ok: "Copy files", danger: false,
+  }).then(async ok => {
+    if (!ok) return;
+    const st = $("#phoneStatus");
+    const btn = $("#phoneImportBtn");
+    st.textContent = "Copying… you can keep this page open.";
+    btn.disabled = true;
+    try {
+      const r = await api("/api/phone/import", {});
+      st.textContent = `Copied ${ (r.folders || []).join(", ") } → ${r.dest}`;
+      toast("Phone files copied into HomeNAS");
+    } catch (e) {
+      st.textContent = "";
+      toast(e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+/* ---------------------------------------------------------------- peer copy */
+function peerMachines() {
+  const st = state.status || {};
+  const me = st.ip || location.hostname;
+  const out = [{ value: me, label: `${st.host || "This PC"} · this PC` }];
+  (st.devices || []).forEach(d => {
+    if (!d.ip || !d.online) return;
+    if (d.ip === me || d.name === st.host) return;
+    out.push({ value: d.ip, label: d.name });
+  });
+  ((state.lan && state.lan.hosts) || []).forEach(h => {
+    if (!(h.ports || []).includes(8090)) return;
+    if (h.ip === me || out.some(o => o.value === h.ip)) return;
+    out.push({ value: h.ip, label: `${h.hostname || h.ip} · LAN` });
+  });
+  return out;
+}
+
+function renderPeer(st) {
+  const fromSel = $("#peerFromSel");
+  const toSel = $("#peerToSel");
+  if (!fromSel || !toSel) return;
+  const machines = peerMachines();
+  const fromHtml = machines.map(m => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join("");
+  if (fromSel.dataset.opts !== fromHtml) { fromSel.dataset.opts = fromHtml; fromSel.innerHTML = fromHtml; }
+  if (!machines.some(m => m.value === fromSel.value)) fromSel.value = machines[0].value;
+  const toOpts = machines.filter(m => m.value !== fromSel.value);
+  const toHtml = (toOpts.length ? toOpts : machines).map(m => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join("");
+  if (toSel.dataset.opts !== toHtml) { toSel.dataset.opts = toHtml; toSel.innerHTML = toHtml; }
+  if (!Array.from(toSel.options).some(o => o.value === toSel.value)) {
+    toSel.value = toSel.options[0] ? toSel.options[0].value : "";
+    state.peer.toPath = "";
+  }
+  state.peer.from = fromSel.value;
+  state.peer.to = toSel.value;
+  updatePeerUi();
+}
+
+function updatePeerUi() {
+  const p = state.peer;
+  const fromPath = $("#peerFromPath");
+  const toPath = $("#peerToPath");
+  const info = $("#peerFromInfo");
+  const btn = $("#peerCopyBtn");
+  if (!btn) return;
+  if (fromPath) {
+    fromPath.textContent = p.fromPath || "Choose a folder…";
+    fromPath.title = p.fromPath || "";
+  }
+  if (toPath) {
+    toPath.textContent = p.toPath || "Choose destination…";
+    toPath.title = p.toPath || "";
+  }
+  if (info) info.textContent = p.items.length ? `${p.items.length} item(s) selected` : "Nothing selected yet";
+  btn.disabled = !(p.items.length && p.toPath && !p.busy);
+  btn.innerHTML = p.busy
+    ? `${svg("refresh")} Copying…`
+    : `${svg("copy")} Copy selected`;
+}
+
+function peerRow(e) {
+  const d = state.peer.dlg;
+  const isDir = !!e.dir;
+  const canCheck = d.side === "from" && !e.root;
+  const checked = state.peer.sel.has(e.path);
+  const k = kindOf(e);
+  return `<div class="peer-row${isDir ? "" : " file"}">
+    ${canCheck
+      ? `<input type="checkbox" data-peer-check="${esc(e.path)}" ${checked ? "checked" : ""} aria-label="Select ${esc(e.name)}">`
+      : `<span class="peer-gap"></span>`}
+    <button class="peer-enter" ${isDir ? `data-peer-enter="${esc(e.path)}"` : "disabled"}>
+      ${svg(ICON[k] || "file")}
+      <span class="peer-nm">${esc(e.name)}</span>
+      ${e.sub ? `<span class="fine peer-sub">${esc(e.sub)}</span>` : ""}
+    </button>
+    <span class="fine peer-size">${isDir ? "" : fmtBytes(e.size)}</span>
+  </div>`;
+}
+
+async function loadPeerView() {
+  const d = state.peer.dlg;
+  const list = $("#peerList");
+  list.innerHTML = `<p class="fine" style="padding:14px">Loading…</p>`;
+  try {
+    if (d.atRoots) {
+      const data = await api(`/api/peer/roots?host=${enc(d.host)}`);
+      const srcs = (data.sources || []).filter(s => s.exists)
+        .map(s => ({ name: s.name || s.path, path: s.path, dir: true, root: true, sub: s.path }));
+      d.entries = srcs;
+      $("#peerDlgPath").textContent = (data.host || d.host) + " · shared folders";
+      list.innerHTML = srcs.length ? srcs.map(peerRow).join("")
+        : `<p class="fine" style="padding:14px">No shared folders on this PC yet. Add them on its Drives tab first.</p>`;
+    } else {
+      const data = await api(`/api/peer/browse?host=${enc(d.host)}&path=${enc(d.path)}`);
+      const es = data.entries || [];
+      d.entries = es;
+      d.parent = data.parent || null;
+      $("#peerDlgPath").textContent = data.path || d.path;
+      list.innerHTML = es.length ? es.map(peerRow).join("")
+        : `<p class="fine" style="padding:14px">This folder is empty.</p>`;
+    }
+    $("#peerUp").disabled = d.atRoots;
+    if (d.side === "from") {
+      $("#peerDlgOk").disabled = !state.peer.items.length;
+      $("#peerSelInfo").textContent = `${state.peer.items.length} selected`;
+    } else {
+      $("#peerDlgOk").disabled = d.atRoots;
+      $("#peerSelInfo").textContent = d.atRoots ? "Open a shared folder first" : "Copies go into this folder";
+    }
+  } catch (e) {
+    $("#peerList").innerHTML = `<p class="fine error" style="padding:14px">${esc(e.message)}</p>`;
+    toast(e.message, true);
+  }
+}
+
+function openPeerDialog(side, path = "") {
+  const host = side === "from" ? state.peer.from : state.peer.to;
+  if (!host) { toast("Pick a machine first", true); return; }
+  state.peer.dlg = { side, host, path: path || "", atRoots: !path, parent: null, entries: [] };
+  $("#peerDlgTitle").textContent = side === "from" ? "Choose files and folders" : "Choose a destination folder";
+  $("#peerDlgOk").textContent = side === "from" ? "Use selection" : "Use this folder";
+  $("#peerDlgOk").disabled = true;
+  $("#peerSelInfo").textContent = "";
+  $("#peerDialog").showModal();
+  loadPeerView();
+}
+
+async function peerCopy() {
+  const p = state.peer;
+  if (!p.items.length || !p.toPath || p.busy) return;
+  const fromLabel = ($("#peerFromSel").selectedOptions[0] || {}).textContent || p.from;
+  const toLabel = ($("#peerToSel").selectedOptions[0] || {}).textContent || p.to;
+  const ok = await askConfirm({
+    title: `Copy ${p.items.length} item(s)?`,
+    text: `From ${fromLabel} → ${toLabel}\nDestination: ${p.toPath}\n\nThe hub streams the files directly between the two PCs. Large folders can take minutes — keep this tab open.`,
+    ok: "Start copy", danger: false,
+  });
+  if (!ok) return;
+  p.busy = true;
+  $("#peerStatus").textContent = "Copying… keep this tab open.";
+  updatePeerUi();
+  try {
+    const r = await api("/api/peer/copy", {
+      from_host: p.from, to_host: p.to, items: p.items, dest_dir: p.toPath,
+    });
+    const skipped = (r.errors || []).length;
+    $("#peerStatus").textContent = `Copied ${r.files} file(s)` + (skipped ? ` · ${skipped} skipped` : "") +
+      (r.dest ? ` → ${r.dest}` : "");
+    toast(`Copied ${r.files} file(s)` + (skipped ? `, ${skipped} skipped` : ""));
+    if (skipped) console.warn("peer copy skipped:", r.errors);
+  } catch (e) {
+    $("#peerStatus").textContent = e.message;
+    toast(e.message, true);
+  } finally {
+    p.busy = false;
+    updatePeerUi();
+  }
+}
+
+/* ---------------------------------------------------------------- twin panel */
+function twinSide(host = "") {
+  return { host, label: "", path: "", atRoots: true, entries: [], roots: [], sel: new Map(),
+           anchor: -1, treeOn: false, treeOpen: new Set(), treeKids: new Map(),
+           busy: false, error: "", token: 0 };
+}
+
+function twinLabelFor(host) {
+  const m = peerMachines().find(x => x.value === host);
+  return m ? m.label : (host || "machine");
+}
+
+function twinFillHosts() {
+  const machines = peerMachines();
+  if (!machines.length) return;
+  const html = machines.map(m => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join("");
+  [["l", "L"], ["r", "R"]].forEach(([key, K]) => {
+    const sel = $("#cmdHost" + K);
+    if (!sel) return;
+    const s = state.twin[key];
+    const opts = s.host && !machines.some(m => m.value === s.host)
+      ? html + `<option value="${esc(s.host)}">${esc(s.label || s.host)} · offline</option>`
+      : html;
+    if (sel.dataset.opts !== opts) { sel.dataset.opts = opts; sel.innerHTML = opts; }
+    if (machines.some(m => m.value === s.host) || s.host) sel.value = s.host;
+    else { s.host = machines[0].value; sel.value = s.host; }
+  });
+}
+
+function twinInit() {
+  const t = state.twin;
+  if (!t.ready) {
+    const selfIp = (state.status || {}).ip || location.hostname;
+    const machines = peerMachines();
+    const left = machines.some(m => m.value === selfIp) ? selfIp : (machines[0] || { value: selfIp }).value;
+    const other = machines.find(m => m.value !== left);
+    t.l = twinSide(left);
+    t.r = twinSide(other ? other.value : left);
+    t.ready = true;
+    twinFillHosts();
+    twinLoad("l");
+    twinLoad("r");
+    return;
+  }
+  twinFillHosts();
+}
+
+function cmdStatus(text) {
+  const el = $("#cmdStatus");
+  if (el) el.textContent = text || "";
+}
+
+async function twinLoad(key) {
+  const s = state.twin[key];
+  const K = key.toUpperCase();
+  const token = ++s.token;
+  s.busy = true;
+  if (!s.entries.length) $("#cmdList" + K).innerHTML = `<p class="fine" style="padding:14px">Loading…</p>`;
+  try {
+    if (s.atRoots) {
+      const data = await api(`/api/peer/roots?host=${enc(s.host)}`);
+      if (token !== s.token) return;
+      s.roots = (data.sources || []).filter(x => x.exists);
+      s.entries = s.roots.map(x => ({ name: x.name, path: x.path, dir: true, root: true, total: x.total, free: x.free }));
+      if (data.host) s.label = data.host;
+      s.error = "";
+    } else {
+      const data = await api(`/api/peer/browse?host=${enc(s.host)}&path=${enc(s.path)}`);
+      if (token !== s.token) return;
+      s.entries = data.entries || [];
+      s.path = data.path || s.path;
+      s.parent = data.parent || null;
+      s.error = "";
+    }
+  } catch (e) {
+    if (token !== s.token) return;
+    s.entries = [];
+    s.error = e.message;
+  } finally {
+    if (token === s.token) {
+      s.busy = false;
+      twinRender(key);
+    }
+  }
+}
+
+function twinNavigate(key, path) {
+  const s = state.twin[key];
+  s.path = path || "";
+  s.atRoots = !path;
+  s.sel.clear();
+  s.anchor = -1;
+  twinLoad(key);
+  if (path) twinTreeReveal(key, path);
+  else if (s.treeOn) twinTreeRender(key);
+}
+
+function twinSetActive(key) {
+  const t = state.twin;
+  if (t.active === key) return;
+  t.active = key;
+  $$(".cmd-pane").forEach(p => p.classList.toggle("is-active", p.dataset.pane === key));
+  const n = $("#cmdActiveName");
+  if (n) n.textContent = key === "l" ? "left" : "right";
+}
+
+function twinCrumbParts(s) {
+  const parts = [{ label: s.label || twinLabelFor(s.host), path: "" }];
+  if (!s.atRoots && s.path) {
+    const sep = s.path.includes("\\") ? "\\" : "/";
+    const segs = s.path.split(/[\\/]+/).filter(Boolean);
+    let acc = s.path.startsWith("/") ? "/" : "";
+    segs.forEach((seg, i) => {
+      if (i === 0 && /^[A-Za-z]:$/.test(seg)) acc = seg;
+      else if (acc === "") acc = seg;
+      else if (acc.endsWith(":")) acc += "\\" + seg;
+      else if (acc.endsWith("/")) acc += seg;
+      else acc += sep + seg;
+      parts.push({ label: seg, path: acc });
+    });
+  }
+  return parts;
+}
+
+function twinRender(key) {
+  const s = state.twin[key];
+  const K = key.toUpperCase();
+  const crumbs = $("#cmdCrumbs" + K);
+  const list = $("#cmdList" + K);
+  const info = $("#cmdInfo" + K);
+  if (!crumbs || !list) return;
+  const hostSel = $("#cmdHost" + K);
+  if (hostSel && hostSel.value !== s.host) hostSel.value = s.host;
+
+  const parts = twinCrumbParts(s);
+  crumbs.innerHTML = parts.map((p, i) =>
+    `<button data-twin-crumb="${esc(p.path)}" title="${esc(p.path || "shared folders")}">${esc(p.label)}</button>` +
+    (i < parts.length - 1 ? `<span class="sep">${svg("chev-r")}</span>` : "")
+  ).join("");
+
+  if (s.error) {
+    list.innerHTML = `<p class="fine error" style="padding:14px">${esc(s.error)}</p>
+      <div class="mini-actions" style="padding:0 10px 10px"><button class="btn small" data-twin-retry="${key}">Retry</button></div>`;
+  } else if (!s.entries.length) {
+    list.innerHTML = s.busy
+      ? `<p class="fine" style="padding:14px">Loading…</p>`
+      : `<p class="fine" style="padding:14px">${s.atRoots
+          ? "This machine shares no folders yet. Add them on its Drives tab."
+          : "This folder is empty."}</p>`;
+  } else {
+    list.innerHTML = s.entries.map(e => {
+      const k = e.dir ? "dir" : kindOf(e);
+      const on = s.sel.has(e.path);
+      return `<div class="cmd-row${e.dir ? " cmd-dir" : ""}${on ? " is-sel" : ""}" data-twin-row="${esc(e.path)}" data-twin-name="${esc(e.name)}">
+        <span class="cmd-ico">${svg(ICON[k] || "file")}</span>
+        <span class="cmd-nm">${esc(e.name)}</span>
+        <span class="cmd-sz">${e.dir ? "folder" : fmtBytes(e.size)}</span>
+        <span class="cmd-dt">${e.root ? "shared" : fmtDate(e.mtime)}</span>
+      </div>`;
+    }).join("");
+  }
+  if (info) {
+    const where = s.atRoots ? "shared folders" : s.path;
+    info.textContent = `${s.entries.length} item(s) · ${s.sel.size} selected · ${where}`;
+    info.title = where;
+  }
+  if (s.treeOn) twinTreeRender(key);
+}
+
+function twinSelect(key, path, ev) {
+  const s = state.twin[key];
+  const idx = s.entries.findIndex(e => e.path === path);
+  if (idx < 0) return;
+  if (ev.ctrlKey || ev.metaKey) {
+    if (s.sel.has(path)) s.sel.delete(path);
+    else s.sel.set(path, { path, name: s.entries[idx].name, dir: !!s.entries[idx].dir });
+  } else if (ev.shiftKey && s.anchor >= 0) {
+    s.sel.clear();
+    const [a, b] = [Math.min(s.anchor, idx), Math.max(s.anchor, idx)];
+    for (let i = a; i <= b; i++) s.sel.set(s.entries[i].path, { path: s.entries[i].path, name: s.entries[i].name, dir: !!s.entries[i].dir });
+  } else {
+    s.sel.clear();
+    s.sel.set(path, { path, name: s.entries[idx].name, dir: !!s.entries[idx].dir });
+    s.anchor = idx;
+  }
+  twinRender(key);
+}
+
+function twinOpen(key, path) {
+  const s = state.twin[key];
+  const e = s.entries.find(x => x.path === path);
+  if (!e) return;
+  if (e.dir) twinNavigate(key, e.path);
+  else preview(e, s.host);
+}
+
+function joinSeg(parent, seg) {
+  if (parent.endsWith("\\") || parent.endsWith("/")) return parent + seg;
+  return parent + (parent.includes("\\") ? "\\" : "/") + seg;
+}
+
+function twinAncestors(s, path) {
+  const root = (s.roots || []).map(r => r.path)
+    .filter(p => norm(path) === norm(p) || norm(path).startsWith(norm(p) + "\\") || norm(path).startsWith(norm(p) + "/"))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!root) return [];
+  const out = [root];
+  const rel = path.slice(root.length).replace(/^[\\/]+/, "");
+  if (!rel) return out;
+  let acc = root;
+  rel.split(/[\\/]+/).filter(Boolean).forEach(seg => {
+    acc = joinSeg(acc, seg);
+    out.push(acc);
+  });
+  return out;
+}
+
+async function twinTreeKids(key, path) {
+  const s = state.twin[key];
+  if (s.treeKids.has(path)) return;
+  s.treeKids.set(path, []);
+  try {
+    const data = await api(`/api/peer/browse?host=${enc(s.host)}&path=${enc(path)}`);
+    s.treeKids.set(path, (data.entries || []).filter(e => e.dir).map(e => ({ path: e.path, name: e.name })));
+  } catch (e) {
+    s.treeKids.set(path, []);
+  }
+}
+
+async function twinTreeReveal(key, path) {
+  const s = state.twin[key];
+  if (!s.treeOn) return;
+  const chain = twinAncestors(s, path);
+  for (const p of chain) {
+    s.treeOpen.add(p);
+    await twinTreeKids(key, p);
+  }
+  twinTreeRender(key);
+}
+
+async function twinTreeToggle(key, path) {
+  const s = state.twin[key];
+  if (s.treeOpen.has(path)) {
+    s.treeOpen.delete(path);
+    twinTreeRender(key);
+    return;
+  }
+  s.treeOpen.add(path);
+  twinRender(key);
+  await twinTreeKids(key, path);
+  twinTreeRender(key);
+}
+
+function twinNodeHtml(key, path, name) {
+  const s = state.twin[key];
+  const open = s.treeOpen.has(path);
+  const kids = s.treeKids.get(path);
+  const cur = !s.atRoots && norm(s.path) === norm(path);
+  let kidsHtml = "";
+  if (open) {
+    kidsHtml = kids && kids.length
+      ? kids.map(k => twinNodeHtml(key, k.path, k.name)).join("")
+      : `<p class="fine" style="padding:2px 6px 2px 22px">empty</p>`;
+  }
+  return `<div class="cmd-node">
+    <button class="cmd-exp${open ? " is-open" : ""}" data-twin-exp="${esc(path)}" aria-label="Expand">${svg("chev-r")}</button>
+    <button class="cmd-node-btn${cur ? " is-cur" : ""}" data-twin-goto="${esc(path)}" title="${esc(path)}">${svg("folder")}<span>${esc(name)}</span></button>
+  </div>
+  <div class="cmd-kids">${kidsHtml}</div>`;
+}
+
+function twinTreeRender(key) {
+  const s = state.twin[key];
+  const K = key.toUpperCase();
+  const box = $("#cmdTree" + K);
+  if (!box) return;
+  box.hidden = !s.treeOn;
+  if (!s.treeOn) return;
+  const roots = s.roots || [];
+  box.innerHTML = roots.length
+    ? roots.map(r => twinNodeHtml(key, r.path, r.name)).join("")
+    : `<p class="fine" style="padding:6px">Open a shared folder first.</p>`;
+}
+
+async function twinTransfer(dir, move) {
+  const t = state.twin;
+  if (t.busy) return;
+  const dst = t[dir];
+  const srcKey = dir === "l" ? "r" : "l";
+  const src = t[srcKey];
+  const srcName = srcKey === "l" ? "left" : "right";
+  const dstName = dir === "l" ? "left" : "right";
+  if (!src.sel.size) return toast("Tick or select files in the " + srcName + " panel first", true);
+  if (dst.atRoots) return toast("Open a folder in the " + dstName + " panel first", true);
+  if (src.host === dst.host && !src.atRoots && norm(src.path) === norm(dst.path)) return toast("Both panels are in the same folder");
+  const items = [...src.sel.values()].map(x => ({ path: x.path, name: x.name, dir: !!x.dir }));
+  if (move) {
+    const ok = await askConfirm({
+      title: `Move ${items.length} item(s) to the ${dstName} panel?`,
+      text: `${twinLabelFor(src.host)} → ${twinLabelFor(dst.host)}\nDestination: ${dst.path}\n\nEach source is removed only after its copy finishes.`,
+      ok: "Move",
+    });
+    if (!ok) return;
+  }
+  t.busy = true;
+  cmdStatus(`${move ? "Moving" : "Copying"} ${items.length} item(s)…`);
+  try {
+    const r = await api("/api/peer/copy", {
+      from_host: src.host, to_host: dst.host, items, dest_dir: dst.path, move,
+    });
+    const skipped = (r.errors || []).length;
+    const verb = move ? "Moved" : "Copied";
+    cmdStatus(`${verb} ${r.files} file(s)${skipped ? ` · ${skipped} skipped` : ""}`);
+    toast(`${verb} ${r.files} file(s)` + (skipped ? `, ${skipped} skipped` : ""), skipped > 0);
+    if (skipped) console.warn("twin transfer skipped:", r.errors);
+    src.sel.clear();
+    twinLoad(dir);
+    if (move) twinLoad(srcKey);
+  } catch (e) {
+    cmdStatus(e.message);
+    toast(e.message, true);
+  } finally {
+    t.busy = false;
+  }
+}
+
+async function twinMkdir() {
+  const key = state.twin.active;
+  const s = state.twin[key];
+  if (s.atRoots) return toast("Open a shared folder first", true);
+  const name = await askText({ title: "New folder", hint: "Folder name", ok: "Create" });
+  if (!name) return;
+  try {
+    await api("/api/peer/fs", { host: s.host, op: "mkdir", path: s.path, name });
+    toast("Folder created");
+    twinLoad(key);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function twinRename(key, entry) {
+  const s = state.twin[key];
+  const name = await askText({ title: "Rename", hint: entry.name, value: entry.name, ok: "Rename" });
+  if (!name || name === entry.name) return;
+  try {
+    await api("/api/peer/fs", { host: s.host, op: "rename", path: entry.path, name });
+    toast("Renamed to " + name);
+    twinLoad(key);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function twinDelete() {
+  const key = state.twin.active;
+  const s = state.twin[key];
+  const items = [...s.sel.values()];
+  if (!items.length) return toast("Select something to delete first", true);
+  const ok = await askConfirm({
+    title: `Delete ${items.length} item(s)?`,
+    text: `From ${twinLabelFor(s.host)} · ${s.path}\n\nThis cannot be undone. Shared roots are protected.`,
+    ok: "Delete",
+  });
+  if (!ok) return;
+  let done = 0;
+  const fails = [];
+  for (const it of items) {
+    try { await api("/api/peer/fs", { host: s.host, op: "delete", path: it.path }); done++; }
+    catch (e) { fails.push(e.message); }
+  }
+  s.sel.clear();
+  toast(fails.length ? `Deleted ${done}, ${fails.length} failed: ${fails[0]}` : `Deleted ${done} item(s)`, fails.length > 0);
+  twinLoad(key);
+}
+
+async function twinUpload(files) {
+  const key = state.twin.active;
+  const s = state.twin[key];
+  if (s.atRoots) return toast("Open a folder in a panel first", true);
+  const arr = [...(files || [])];
+  if (!arr.length) return;
+  cmdStatus(`Uploading ${arr.length} file(s)…`);
+  let done = 0;
+  const fails = [];
+  for (const f of arr) {
+    try {
+      const qs = `host=${enc(s.host)}&dir=${enc(s.path)}&name=${enc(f.name)}`;
+      const r = await fetch("/api/peer/upload?" + qs, { method: "POST", headers: { "X-HomeNAS": "1" }, body: f });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || data.ok === false) throw new Error(data.error || ("HTTP " + r.status));
+      done++;
+    } catch (e) { fails.push(f.name + ": " + e.message); }
+  }
+  cmdStatus(`Uploaded ${done} file(s)` + (fails.length ? ` · ${fails.length} failed` : ""));
+  toast(fails.length ? `Uploaded ${done}, ${fails.length} failed` : `Uploaded ${done} file(s)`, fails.length > 0);
+  twinLoad(key);
+}
+
+function closeCmdCtx() {
+  const m = $("#cmdMenu");
+  if (m) m.hidden = true;
+}
+
+function twinCtxMenu(x, y, key, entry) {
+  const menu = $("#cmdMenu");
+  const otherName = key === "l" ? "right" : "left";
+  const items = [];
+  if (entry) {
+    items.push(`<button class="ctx-item" data-tctx="open">${svg(entry.dir ? "folder" : "file")} ${entry.dir ? "Open folder" : "Preview"}</button>`);
+    if (!entry.dir) {
+      items.push(`<a class="ctx-item" href="${twinFileUrl(state.twin[key].host, entry.path, true)}" target="_blank" rel="noopener">${svg("file")} Open full page</a>`);
+      items.push(`<a class="ctx-item" href="${twinFileUrl(state.twin[key].host, entry.path, false)}" download>${svg("download")} Download</a>`);
+    }
+    items.push(`<div class="ctx-sep"></div>`);
+    items.push(`<button class="ctx-item" data-tctx="copy">${svg("copy")} Copy to ${otherName} panel</button>`);
+    items.push(`<button class="ctx-item" data-tctx="move">${svg("move")} Move to ${otherName} panel</button>`);
+    items.push(`<div class="ctx-sep"></div>`);
+    items.push(`<button class="ctx-item" data-tctx="rename">${svg("pencil")} Rename</button>`);
+    items.push(`<button class="ctx-item danger" data-tctx="delete">${svg("trash")} Delete</button>`);
+  } else {
+    items.push(`<button class="ctx-item" data-tctx="newfolder">${svg("plus")} New folder</button>`);
+    items.push(`<label class="ctx-item">${svg("upload")} Upload files…<input type="file" id="tctxUpload" multiple hidden></label>`);
+    items.push(`<button class="ctx-item" data-tctx="selectall">${svg("list")} Select all</button>`);
+    items.push(`<button class="ctx-item" data-tctx="refresh">${svg("refresh")} Refresh</button>`);
+  }
+  menu.innerHTML = items.join("");
+  menu.dataset.side = key;
+  menu.dataset.path = entry ? entry.path : "";
+  menu.hidden = false;
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.max(6, Math.min(x, innerWidth - r.width - 8)) + "px";
+  menu.style.top = Math.max(6, Math.min(y, innerHeight - r.height - 8)) + "px";
+}
+
+function bindTwinEvents() {
+  $$("[data-cmd]").forEach(b => b.addEventListener("click", () => {
+    const c = b.dataset.cmd;
+    if (c === "r") return twinTransfer("r", false);
+    if (c === "l") return twinTransfer("l", false);
+    if (c === "mr") return twinTransfer("r", true);
+    if (c === "ml") return twinTransfer("l", true);
+    if (c === "mkdir") return twinMkdir();
+    if (c === "delete") return twinDelete();
+  }));
+  $("#cmdUpload").addEventListener("change", e => {
+    twinUpload(e.target.files);
+    e.target.value = "";
+  });
+  $("#cmdRefresh").addEventListener("click", () => {
+    twinLoad("l");
+    twinLoad("r");
+  });
+
+  $$(".cmd-pane").forEach(p => p.addEventListener("pointerdown", () => twinSetActive(p.dataset.pane)));
+
+  [["l", "L"], ["r", "R"]].forEach(([key, K]) => {
+    $("#cmdHost" + K).addEventListener("change", () => {
+      const s = state.twin[key];
+      s.host = $("#cmdHost" + K).value;
+      s.path = "";
+      s.atRoots = true;
+      s.entries = [];
+      s.roots = [];
+      s.sel.clear();
+      s.error = "";
+      s.treeOpen.clear();
+      s.treeKids.clear();
+      twinSetActive(key);
+      twinLoad(key);
+    });
+    $("#cmdTreeChk" + K).addEventListener("change", e => {
+      const s = state.twin[key];
+      s.treeOn = e.target.checked;
+      const box = $("#cmdTree" + K);
+      if (box) box.hidden = !s.treeOn;
+      if (s.treeOn) {
+        twinTreeRender(key);
+        if (!s.atRoots) twinTreeReveal(key, s.path);
+      }
+    });
+    $("#cmdTree" + K).addEventListener("click", e => {
+      const exp = e.target.closest("[data-twin-exp]");
+      if (exp) return twinTreeToggle(key, exp.dataset.twinExp);
+      const go = e.target.closest("[data-twin-goto]");
+      if (go) {
+        twinSetActive(key);
+        twinNavigate(key, go.dataset.twinGoto);
+      }
+    });
+    $("#cmdCrumbs" + K).addEventListener("click", e => {
+      const b = e.target.closest("[data-twin-crumb]");
+      if (!b) return;
+      twinSetActive(key);
+      twinNavigate(key, b.dataset.twinCrumb);
+    });
+    const list = $("#cmdList" + K);
+    list.addEventListener("click", e => {
+      const retry = e.target.closest("[data-twin-retry]");
+      if (retry) return twinLoad(retry.dataset.twinRetry);
+      twinSetActive(key);
+      const row = e.target.closest("[data-twin-row]");
+      if (row) twinSelect(key, row.dataset.twinRow, e);
+    });
+    list.addEventListener("dblclick", e => {
+      const row = e.target.closest("[data-twin-row]");
+      if (row) twinOpen(key, row.dataset.twinRow);
+    });
+    list.addEventListener("contextmenu", e => {
+      e.preventDefault();
+      const row = e.target.closest("[data-twin-row]");
+      const s = state.twin[key];
+      let entry = null;
+      if (row) {
+        const path = row.dataset.twinRow;
+        if (!s.sel.has(path)) {
+          s.sel.clear();
+          const en = s.entries.find(x => x.path === path);
+          if (en) s.sel.set(path, { path, name: en.name, dir: !!en.dir });
+          twinRender(key);
+        }
+        entry = { path, name: row.dataset.twinName, dir: row.classList.contains("cmd-dir") };
+      }
+      twinCtxMenu(e.clientX, e.clientY, key, entry);
+    });
+  });
+
+  $("#cmdMenu").addEventListener("click", e => {
+    const b = e.target.closest("[data-tctx]");
+    if (!b) return;
+    const menu = $("#cmdMenu");
+    const key = menu.dataset.side || state.twin.active;
+    const path = menu.dataset.path;
+    const act = b.dataset.tctx;
+    const s = state.twin[key];
+    const other = key === "l" ? "r" : "l";
+    const entry = s.entries.find(x => x.path === path);
+    closeCmdCtx();
+    twinSetActive(key);
+    if (act === "open" && entry) return twinOpen(key, path);
+    if ((act === "copy" || act === "move") && entry) {
+      s.sel.clear();
+      s.sel.set(path, { path, name: entry.name, dir: !!entry.dir });
+      return twinTransfer(other, act === "move");
+    }
+    if (act === "rename" && entry) return twinRename(key, entry);
+    if (act === "delete" && entry) {
+      s.sel.clear();
+      s.sel.set(path, { path, name: entry.name, dir: !!entry.dir });
+      return twinDelete();
+    }
+    if (act === "newfolder") return twinMkdir();
+    if (act === "selectall") {
+      s.sel.clear();
+      s.entries.forEach(x => s.sel.set(x.path, { path: x.path, name: x.name, dir: !!x.dir }));
+      return twinRender(key);
+    }
+    if (act === "refresh") return twinLoad(key);
+  });
+  $("#cmdMenu").addEventListener("change", e => {
+    if (e.target.id === "tctxUpload") {
+      twinUpload(e.target.files);
+      closeCmdCtx();
+    }
+  });
+  document.addEventListener("pointerdown", e => {
+    if (!e.target.closest("#cmdMenu")) closeCmdCtx();
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") closeCmdCtx();
+  });
 }
 
 /* ---------------------------------------------------------------- pairing */
@@ -846,21 +2466,64 @@ function renderPairDevices(devices) {
         <b>${esc(d.name)}</b>
         <span class="fine">${esc(d.ip || "same network")} · paired ${esc(fmtDate(d.paired))} · last seen ${esc(fmtDate(d.last))}</span>
       </div>
+      <button class="btn small" data-pair-rename="${esc(d.id)}">Rename</button>
       <button class="btn small danger" data-pair-forget="${esc(d.id)}">Forget</button>
     </div>`).join("");
 }
 
+async function renamePair(id) {
+  const d = ((state.pair && state.pair.devices) || []).find(x => x.id === id);
+  const name = await askText({
+    title: "Name this phone",
+    hint: "Shown in the paired list, LAN machines and the IP scanner — useful when two phones are on the LAN.",
+    value: (d && d.name) || "", ok: "Save name",
+  });
+  if (!name) return;
+  try {
+    const r = await api("/api/pair/rename", { id, name });
+    state.pair = { ...(state.pair || {}), devices: r.devices || [] };
+    renderPairDevices(r.devices || []);
+    if (state.status) renderMachines(state.status);
+    if (state.lan && state.lan.hosts) {
+      state.lan.hosts.forEach(h => {
+        if (h.paired && (h.paired === (d && d.name) || (d && sameMac(h.mac, d.mac)))) {
+          h.paired = name;
+          if (h.name === (d && d.name) || h.hostname === (d && d.name)) h.name = h.hostname = name;
+        }
+      });
+      renderLan();
+    }
+    toast("Phone renamed to " + name);
+  } catch (e) { toast(e.message, true); }
+}
+
+let _pairSig = "";
 async function loadPair() {
   try {
     const d = await api("/api/pair");
     state.pair = d;
+    const sig = JSON.stringify(d.devices || []) + "|" + d.code;
+    if (sig === _pairSig) return;
+    _pairSig = sig;
     $("#pairCode").textContent = d.code;
     $("#pairUrl").textContent = d.url;
     drawPairQr(d.url);
     renderPairDevices(d.devices || []);
+    if (state.status) renderMachines(state.status);
   } catch (e) {
     $("#pairUrl").textContent = "Pairing unavailable — restart HomeNAS";
   }
+}
+
+function explainPhoneFiles() {
+  const url = ($("#phoneUrl") && $("#phoneUrl").textContent) || "";
+  askConfirm({
+    title: "Files between phone and PC",
+    text: "On the phone, open " + (url || "the hub address") + " (or the HomeNAS Phone app) and go to Files — everything shared here can be browsed and downloaded there. "
+      + "To bring phone photos or folders onto this PC, open any shared folder on the phone and upload there, "
+      + "or plug the phone in by USB and use Tools → Phone import.",
+    ok: "Copy phone link", danger: false,
+  }).then(ok => { if (ok && url) copyText(url); });
 }
 
 async function forgetPair(id) {
@@ -885,10 +2548,25 @@ function bindEvents() {
   $("#guideBtn").addEventListener("click", () => window.open("/guide", "_blank"));
 
   $("#railRefresh").addEventListener("click", () => loadStatus(false));
-  $("#railDrives").addEventListener("click", () => loadStatus(false));
+  $("#railDrives").addEventListener("click", () => {
+    if (state.rail.sel !== "local") return loadRailRoots();
+    loadStatus(false);
+  });
   $("#rescanBtn").addEventListener("click", async () => {
     await loadStatus(false);
     toast("Drive list refreshed");
+  });
+  $("#exposeAll").addEventListener("change", async e => {
+    const on = e.target.checked;
+    try {
+      await api("/api/expose", { on });
+      toast(on ? "Every drive on this PC is now visible on the LAN"
+               : "Back to shared folders only");
+      await loadStatus(false);
+    } catch (err) {
+      e.target.checked = !on;
+      toast(err.message, true);
+    }
   });
 
   $("#phoneCard").addEventListener("click", () => copyText($("#phoneUrl").textContent));
@@ -896,19 +2574,24 @@ function bindEvents() {
   $("#copyLinkBtn").addEventListener("click", () => copyText($("#phoneUrl").textContent));
   $("#pairCopy").addEventListener("click", () => copyText($("#pairUrl").textContent));
   $("#pairDevices").addEventListener("click", e => {
+    const rn = e.target.closest("[data-pair-rename]");
+    if (rn) return renamePair(rn.dataset.pairRename);
     const b = e.target.closest("[data-pair-forget]");
     if (b) forgetPair(b.dataset.pairForget);
   });
 
   $("#machineList").addEventListener("click", e => {
+    const ph = e.target.closest("[data-phone-pair]");
+    if (ph) return explainPhoneFiles();
     const m = e.target.closest("[data-machine]");
-    if (!m) return;
-    if (m.dataset.machine === "local") {
-      const first = (state.status?.sources || []).find(s => s.exists);
-      if (first) openSource(first); else setView("files");
-    } else setView("devices");
+    if (m) selectMachine(m.dataset.machine);
   });
   $("#driveList").addEventListener("click", e => {
+    const rw = e.target.closest("[data-railwake]");
+    if (rw) return wakeDevice(rw.dataset.railwake);
+    if (e.target.closest("[data-railretry]")) return loadRailRoots();
+    const rd = e.target.closest("[data-rpath]");
+    if (rd) return openRailDrive(rd.dataset.rhost, rd.dataset.rpath);
     const d = e.target.closest("[data-drive]");
     if (!d) return;
     const st = state.status;
@@ -958,6 +2641,7 @@ function bindEvents() {
 
   ["#fileList", "#fileGrid"].forEach(sel => {
     $(sel).addEventListener("click", async e => {
+      if (e.target.closest(".ft-check")) return;
       const del = e.target.closest("[data-act='delete']");
       if (del) { const row = del.closest("[data-path]"); return deleteEntry({ name: row.dataset.name, path: row.dataset.path, dir: row.dataset.dir === "1" }); }
       const ren = e.target.closest("[data-act='rename']");
@@ -980,7 +2664,83 @@ function bindEvents() {
         }
       }
     });
+    $(sel).addEventListener("change", e => {
+      if (e.target.id === "selAll") return selectAllVisible(e.target.checked);
+      const box = e.target.closest("[data-select]");
+      if (!box) return;
+      if (box.checked) state.selected.add(box.dataset.select);
+      else state.selected.delete(box.dataset.select);
+      const row = box.closest("[data-path]");
+      if (row) row.classList.toggle("is-selected", box.checked);
+      updateSelBar();
+      syncSelAll();
+    });
   });
+
+  $("#selViewBtn").addEventListener("click", viewSelected);
+  $("#selRenameBtn").addEventListener("click", renameSelected);
+  $("#selAllBtn").addEventListener("click", () => {
+    const vis = visibleEntries();
+    const allOn = vis.length > 0 && vis.every(e => state.selected.has(e.path));
+    selectAllVisible(!allOn);
+  });
+  $("#selClearBtn").addEventListener("click", () => { state.selected.clear(); paintSelection(); });
+  $("#selDeleteBtn").addEventListener("click", deleteSelected);
+  $("#selCopyBtn").addEventListener("click", () => openDest("copy"));
+  $("#selMoveBtn").addEventListener("click", () => openDest("move"));
+  $("#destList").addEventListener("click", e => {
+    const b = e.target.closest("[data-dest]");
+    if (b) loadDest(b.dataset.dest);
+  });
+  $("#destRootSel").addEventListener("change", e => loadDest(e.target.value));
+  $("#destUp").addEventListener("click", () => {
+    const d = state.dest;
+    if (!d) return;
+    const p = d.path.replace(/[\\/]+$/, "");
+    const idx = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
+    let parent = idx > 0 ? p.slice(0, idx) : "/";
+    if (/^[A-Za-z]:$/.test(parent)) parent += "\\";
+    if (norm(parent).startsWith(norm(d.root)) && norm(parent) !== norm(d.path)) loadDest(parent);
+  });
+  $("#destGoBtn").addEventListener("click", runTransfer);
+  $("#destDialog").addEventListener("close", () => { state.dest = null; });
+
+  ["#fileList", "#fileGrid"].forEach(sel => {
+    $(sel).addEventListener("contextmenu", e => {
+      e.preventDefault();
+      const row = e.target.closest("[data-path]");
+      if (row) {
+        if (!state.selected.has(row.dataset.path)) {
+          state.selected.clear();
+          state.selected.add(row.dataset.path);
+          paintSelection();
+        }
+      } else {
+        state.selected.clear();
+        paintSelection();
+      }
+      openCtx(e.clientX, e.clientY);
+    });
+  });
+  $("#ctxMenu").addEventListener("click", e => {
+    const b = e.target.closest("[data-ctx]");
+    if (!b) { closeCtx(); return; }
+    const act = b.dataset.ctx;
+    closeCtx();
+    const sel = selectedEntries();
+    if (act === "view") return viewSelected();
+    if (act === "rename") return renameSelected();
+    if (act === "copy") return openDest("copy");
+    if (act === "move") return openDest("move");
+    if (act === "delete") return sel.length === 1 ? deleteEntry(sel[0]) : deleteSelected();
+    if (act === "newfolder") return $("#newFolderBtn").click();
+    if (act === "selectall") return selectAllVisible(true);
+  });
+  document.addEventListener("pointerdown", e => {
+    if (!e.target.closest("#ctxMenu")) closeCtx();
+  });
+  window.addEventListener("scroll", closeCtx, true);
+  document.addEventListener("keydown", e => { if (e.key === "Escape") closeCtx(); });
 
   $("#newFolderBtn").addEventListener("click", async () => {
     const name = await askText({ title: "New folder", hint: state.path, value: "", ok: "Create" });
@@ -999,9 +2759,23 @@ function bindEvents() {
     uploadFiles(e.target.files, true);
     e.target.value = "";
   });
+  // Inside the HomeNAS Phone app the WebView cannot hand back a directory, so
+  // "Upload folder" delegates to the app: tap a folder, it uploads the whole tree.
+  if (window.HN && typeof window.HN.hasFolderPicker === "function") {
+    $("#uploadDir").closest("label").addEventListener("click", e => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!state.path) { toast("Open a folder first", true); return; }
+      window.HN.pickFolder(state.path);
+    }, true);
+    window.hnFolderUploaded = msg => {
+      toast(msg || "Folder uploaded", String(msg).indexOf("failed") !== -1);
+      if (state.view === "files") openPath(state.path);
+    };
+  }
 
-  $("#scanBtn").addEventListener("click", scanMedia);
-  $("#mediaRootSel").addEventListener("change", e => { e.target.dataset.user = "1"; });
+  $("#scanBtn").addEventListener("click", () => scanMedia());
+  $("#mediaRootSel").addEventListener("change", e => { e.target.dataset.user = "1"; switchMediaRoot(); });
   $("#mediaFilter").addEventListener("click", e => {
     const chip = e.target.closest("[data-kind]");
     if (!chip) return;
@@ -1011,11 +2785,106 @@ function bindEvents() {
   });
   $("#mediaGrid").addEventListener("click", e => {
     const tile = e.target.closest("[data-media]");
-    if (!tile) return;
-    preview({
-      name: tile.dataset.name, path: tile.dataset.media, dir: false,
-      size: Number(tile.dataset.size), mtime: Number(tile.dataset.mtime), ext: tile.dataset.ext,
+    if (tile) openPlayer(tile.dataset.media);
+  });
+  const deepBtn = $("#deepScanBtn");
+  if (deepBtn) deepBtn.addEventListener("click", deepScanMedia);
+
+  const dlg = $("#playerDialog");
+  if (dlg) {
+    const resetPlayer = () => {
+      stopSlideshow();
+      const stage = $("#mpStage");
+      if (stage) stage.innerHTML = "";
+      state.player.items = [];
+      state.player.idx = -1;
+    };
+    dlg.addEventListener("close", resetPlayer);
+    dlg.addEventListener("cancel", resetPlayer);
+    const closeBtn = dlg.querySelector("[data-close]");
+    if (closeBtn) closeBtn.addEventListener("click", resetPlayer);
+    $("#mpPrev").addEventListener("click", () => playerStep(-1));
+    $("#mpNext").addEventListener("click", () => playerStep(1));
+    $("#mpPlay").addEventListener("click", toggleSlideshow);
+    $("#mpArtSearch").addEventListener("click", e => { e.preventDefault(); openArtSearch(); });
+    dlg.addEventListener("keydown", e => {
+      if (e.key === "ArrowLeft") playerStep(-1);
+      if (e.key === "ArrowRight") playerStep(1);
     });
+  }
+
+  const dlnaToggle = $("#dlnaToggle");
+  if (dlnaToggle) dlnaToggle.addEventListener("click", toggleDlna);
+  const dlnaCopy = $("#dlnaCopy");
+  if (dlnaCopy) dlnaCopy.addEventListener("click", () => {
+    const d = (state.status && state.status.dlna) || {};
+    copyText(`http://${d.host || location.hostname}:${d.port || location.port}/dlna/description.xml`);
+  });
+
+  const lanBtn = $("#lanScanBtn");
+  if (lanBtn) lanBtn.addEventListener("click", () => scanLan(true));
+  const lanList = $("#lanList");
+  if (lanList) lanList.addEventListener("click", e => {
+    const w = e.target.closest("[data-wake]");
+    if (w) return wakeDevice(w.dataset.wake);
+    const c = e.target.closest("[data-copyip]");
+    if (c) copyText(c.dataset.copyip);
+  });
+
+  const pBtn = $("#printerScanBtn");
+  if (pBtn) pBtn.addEventListener("click", () => loadPrinters(true));
+  const pCards = $("#printerCards");
+  if (pCards) pCards.addEventListener("click", e => {
+    const t = e.target.closest("[data-print]");
+    if (t) return testPrint(t.dataset.print);
+    const c = e.target.closest("[data-copyip]");
+    if (c) copyText(c.dataset.copyip);
+  });
+  const sBtn = $("#scanPageBtn");
+  if (sBtn) sBtn.addEventListener("click", scanPage);
+
+  const sysBtn = $("#sysinfoBtn");
+  if (sysBtn) sysBtn.addEventListener("click", () => loadSysinfo(true));
+  const chips = $("#toolChips");
+  if (chips) chips.addEventListener("click", async e => {
+    const b = e.target.closest("[data-tool]");
+    if (!b) return;
+    const ok = await askConfirm({
+      title: "Open this Windows tool?",
+      text: `“${b.textContent.trim()}” opens on the hub PC screen. It is read-only: HomeNAS never formats, deletes or changes boot settings.`,
+      ok: "Open it",
+    });
+    if (!ok) return;
+    try {
+      const r = await api("/api/tool/open", { tool: b.dataset.tool });
+      toast(r.message || "Opened on the hub PC");
+    } catch (err) { toast(err.message, true); }
+  });
+  const repair = $("#repairCmds");
+  if (repair) repair.addEventListener("click", e => {
+    const c = e.target.closest("[data-copycmd]");
+    if (c) copyText(c.dataset.copycmd);
+  });
+  const speedBtn = $("#speedBtn");
+  if (speedBtn) speedBtn.addEventListener("click", runSpeedTest);
+
+  const autoBtn = $("#autoStartBtn");
+  if (autoBtn) autoBtn.addEventListener("click", toggleAutostart);
+  const instCopy = $("#installCopy");
+  if (instCopy) instCopy.addEventListener("click", () => copyText($("#installUrl").textContent));
+  const chkUpd = $("#checkUpdateBtn");
+  if (chkUpd) chkUpd.addEventListener("click", async () => {
+    chkUpd.disabled = true;
+    await checkUpdate(true);
+    chkUpd.disabled = false;
+    toast(state.update && state.update.update
+      ? "Newer build v" + state.update.latest + " found on " + state.update.source
+      : "You are running the newest build");
+  });
+  const updLater = $("#updateLater");
+  if (updLater) updLater.addEventListener("click", () => {
+    if (state.update) localStorage.setItem(UPDATE_HIDE, state.update.latest);
+    $("#updateBanner").hidden = true;
   });
 
   $("#driveCards").addEventListener("click", async e => {
@@ -1112,8 +2981,81 @@ function bindEvents() {
     if (d) {
       const first = (state.status?.sources || []).find(s => s.exists);
       if (first) openSource(first); else setView("files");
+      return;
     }
+    const rf = e.target.closest("[data-remote-files]");
+    if (rf) return openRemoteFiles(rf.dataset.remoteFiles);
+    const pw = e.target.closest("[data-power]");
+    if (pw) return powerDevice(pw.dataset.host, pw.dataset.power);
+    const card = e.target.closest(".dev-card[data-machine]");
+    if (card) selectMachine(card.dataset.machine);
   });
+  const phoneScan = $("#phoneScanBtn");
+  if (phoneScan) phoneScan.addEventListener("click", loadPhone);
+  const phoneImp = $("#phoneImportBtn");
+  if (phoneImp) phoneImp.addEventListener("click", importPhone);
+
+  const peerFrom = $("#peerFromSel");
+  if (peerFrom) {
+    peerFrom.addEventListener("change", () => {
+      state.peer.from = peerFrom.value;
+      state.peer.items = [];
+      state.peer.sel.clear();
+      state.peer.fromPath = "";
+      const before = state.peer.to;
+      renderPeer(state.status);
+      if (state.peer.to !== before) state.peer.toPath = "";
+      updatePeerUi();
+    });
+    $("#peerToSel").addEventListener("change", () => {
+      const before = state.peer.to;
+      state.peer.to = $("#peerToSel").value;
+      if (state.peer.to !== before) state.peer.toPath = "";
+      updatePeerUi();
+    });
+    $("#peerFromBrowse").addEventListener("click", () => openPeerDialog("from"));
+    $("#peerToBrowse").addEventListener("click", () => openPeerDialog("to"));
+    $("#peerCopyBtn").addEventListener("click", peerCopy);
+    $("#peerDlgCancel").addEventListener("click", () => $("#peerDialog").close());
+    $("#peerUp").addEventListener("click", () => {
+      const d = state.peer.dlg;
+      if (d.atRoots) return;
+      if (d.parent) { d.path = d.parent; loadPeerView(); }
+      else { d.atRoots = true; d.path = ""; loadPeerView(); }
+    });
+    $("#peerDlgOk").addEventListener("click", () => {
+      const d = state.peer.dlg;
+      if (d.side === "from") {
+        state.peer.items = [...state.peer.sel.values()];
+        state.peer.fromPath = d.path || "Selected items";
+      } else {
+        if (d.atRoots) return;
+        state.peer.toPath = d.path;
+      }
+      $("#peerDialog").close();
+      updatePeerUi();
+    });
+    const peerList = $("#peerList");
+    peerList.addEventListener("change", e => {
+      const chk = e.target.closest("[data-peer-check]");
+      if (!chk) return;
+      const path = chk.dataset.peerCheck;
+      const entry = (state.peer.dlg.entries || []).find(x => x.path === path);
+      if (chk.checked && entry) state.peer.sel.set(path, { path, name: entry.name, dir: !!entry.dir });
+      else state.peer.sel.delete(path);
+      if (state.peer.dlg.side === "from") {
+        $("#peerDlgOk").disabled = !state.peer.sel.size;
+        $("#peerSelInfo").textContent = `${state.peer.sel.size} selected`;
+      }
+    });
+    peerList.addEventListener("click", e => {
+      const go = e.target.closest("[data-peer-enter]");
+      if (!go || !go.dataset.peerEnter) return;
+      state.peer.dlg.path = go.dataset.peerEnter;
+      state.peer.dlg.atRoots = false;
+      loadPeerView();
+    });
+  }
   $("#addDeviceBtn").addEventListener("click", () => {
     $("#devName").value = ""; $("#devMac").value = ""; $("#devError").textContent = "";
     $("#deviceDialog").showModal();
@@ -1142,8 +3084,10 @@ function bindEvents() {
     if (e.target === $("#previewDialog")) $("#previewDialog").close();
   });
 
+  bindTwinEvents();
+
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadStatus(false);
+    if (!document.hidden) { loadStatus(false); loadPair(); }
   });
 }
 
@@ -1182,9 +3126,22 @@ function openAddDialog() {
 }
 
 /* ---------------------------------------------------------------- boot */
+function startClock() {
+  const el = $("#hudClock");
+  if (!el) return;
+  const paint = () => {
+    const d = new Date();
+    el.textContent = d.toLocaleDateString(undefined, { weekday: "short", day: "2-digit", month: "short" }).toUpperCase()
+      + " · " + d.toLocaleTimeString(undefined, { hour12: false });
+  };
+  paint();
+  setInterval(paint, 1000);
+}
+
 async function boot() {
   initTheme();
   bindEvents();
+  startClock();
   if (state.sort) $("#sortSelect").value = state.sort;
   if (state.layout === "grid") $("#gridBtn").classList.add("is-active"), $("#listBtn").classList.remove("is-active");
 
@@ -1217,7 +3174,14 @@ async function boot() {
     setView(view);
   }
 
-  setInterval(() => { if (!document.hidden) loadStatus(true); }, 4000);
+  setInterval(() => {
+    if (document.hidden) return;
+    loadStatus(true);
+    if (state.view === "home") loadPair();
+  }, 4000);
+
+  checkUpdate();
+  setInterval(() => { if (!document.hidden) checkUpdate(); }, 30 * 60 * 1000);
 }
 
 boot();

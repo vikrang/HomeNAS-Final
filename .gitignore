@@ -35,3 +35,15 @@ local.properties
 Thumbs.db
 .vscode/
 .idea/
+
+# Per-machine credentials & info (never commit)
+**/admin-password.txt
+**/access-info.txt
+**/devices.ini
+
+# Ship the phone companion app with updates
+!HomeNAS/apps/
+!HomeNAS/apps/*.apk
+
+# Stale duplicate extract (old build); canonical source is HomeNAS/
+HomeNAS-Final/

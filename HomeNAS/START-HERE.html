@@ -86,7 +86,7 @@
 
   <p class="eyebrow">SET UP ONCE. THEN JUST USE IT.</p>
   <h1>One click installs it.<br><em>One dashboard does it all.</em></h1>
-  <p class="lead">HomeNAS turns this PC into a private file server for your home network. Browse every shared drive, preview photos and videos, upload, rename, delete, wake other PCs and open it all from your phone — from a single page at <code>http://localhost:8090</code>. Drives are read in place. Nothing is formatted, pooled, merged or moved.</p>
+  <p class="lead">HomeNAS turns this PC into a private file server for your home network. Browse every shared drive, play photos, videos and music, stream them to any DLNA TV, wake, restart or shut down other PCs, print and scan, scan the network and import phone photos — all from a single page at <code>http://localhost:8090</code>. Drives are read in place. Nothing is formatted, pooled, merged or moved.</p>
 
   <div class="grid g3">
     <div class="card ok">
@@ -101,25 +101,29 @@
     </div>
     <div class="card ok">
       <h2><span class="num">3</span>Phone</h2>
-      <p>Open the dashboard address shown on the Home tab, or install <code>apps/HomeWOL.apk</code>.</p>
-      <p>The app wakes the desktop with one tap and opens HomeNAS when it answers.</p>
+      <p>Open the dashboard address shown on the Home tab, or install <code>apps/HomeNAS-Phone.apk</code>.</p>
+      <p>The app is a live control panel: every PC with its online status, wake buttons, and one-tap access to Files, Media, Printers and Tools.</p>
     </div>
   </div>
 
   <div class="section">
-    <h2>One address, five tabs</h2>
+    <h2>One address, nine tabs</h2>
     <p class="sub">The dashboard is the product now — the classic file engine is optional backup.</p>
     <div class="tabs-line">
       <span><b>Home</b> · health, wake, quick access</span>
       <span><b>Files</b> · browse and manage files</span>
-      <span><b>Media</b> · photo/video wall</span>
+      <span><b>Twin</b> · two machines, side by side</span>
+      <span><b>Media</b> · wall, player, DLNA server</span>
       <span><b>Drives</b> · shares and network mounts</span>
-      <span><b>Devices</b> · Wake-on-LAN</span>
+      <span><b>Devices</b> · LAN scan, power, phones</span>
+      <span><b>Printers</b> · Brother print and scan</span>
+      <span><b>Tools</b> · disks, repair guidance</span>
+      <span><b>Install</b> · APK, autostart, ZIP</span>
     </div>
     <div class="grid g2">
       <div class="card">
         <h2>Dashboard · <code>:8090</code></h2>
-        <p>This is everything: live CPU and memory, storage rings, the file browser, the media wall, drives and Wake-on-LAN. No login, no popups, starts hidden with the PC.</p>
+        <p>This is everything: live CPU and memory, storage rings, the file browser, the media wall with a DLNA server, drives, Wake-on-LAN, the LAN scanner, printers, system tools and install helpers. No login, no popups, starts hidden with the PC.</p>
         <p>On a phone it rearranges itself: tabs at the top, one column, large touch targets.</p>
       </div>
       <div class="card">
@@ -138,7 +142,7 @@
         <li><b>Windows may ask for administrator approval once</b> — only to add a firewall rule for ports 8090 and 8080. If Python is already allowed, no prompt appears.</li>
         <li><b>Everything starts hidden.</b> Nothing stays open on your desktop. Logs go to <code>data\hub.log</code>, <code>data\hub.err.log</code>, <code>data\server.out.log</code>.</li>
         <li><b>Autostart is installed at sign-in</b>, so a Wake-on-LAN boot lands you in a working NAS. Delete the “HomeNAS Hub” shortcut from your Startup folder to opt out.</li>
-        <li><b>Your first shared folder</b> is <code>Shared Drop</code>. Disk roots are added as shares from the Drives tab, on demand — they are never touched on disk.</li>
+        <li><b>Two ways to share.</b> On the Drives tab, tick <b>Open every drive to the LAN</b> and the whole PC — all its drives and folders — is visible to the other computers and the phone immediately. Or keep it off and add individual folders. Either way nothing is modified on disk.</li>
       </ul>
     </div>
   </div>
@@ -152,7 +156,7 @@
         <li><b>Network card</b> lists every address for this machine. Use the 192.168.x.x address on your phone. <b>Copy link</b> copies the dashboard address.</li>
         <li><b>Quick access</b> opens any shared folder in one tap — this is the fastest way into Files from a phone.</li>
         <li><b>Wake button</b> wakes the PC configured for Wake-on-LAN (name shown on the button). It is also the button you press from the phone app.</li>
-        <li><b>Phone card</b> repeats the dashboard address with a copy button and the HomeWOL download.</li>
+        <li><b>Phone card</b> repeats the dashboard address with a copy button and the HomeNAS Phone APK download.</li>
         <li><b>Pair your Android phone</b> card shows a QR code, the 6-digit pairing code and the list of phones already paired. See <b>Pair your Android phone</b> below.</li>
       </ul>
     </div>
@@ -188,6 +192,9 @@
         <li><b>Know the scan limit:</b> it stops after about 12 seconds or 400 items, six folder levels deep, to keep the page fast. A huge drive is <em>sampled</em> — use Files when you need an exact folder.</li>
         <li>Folders named <b>Pictures, Photos, DCIM, Videos, Movies, Music</b> are searched first. System folders (<code>Windows</code>, <code>AppData</code>, <code>Program Files</code>), caches, <code>node_modules</code>, <code>.git</code> and tiny icon files are skipped.</li>
         <li>When more than 240 tiles match, the wall shows the first 240 and says so — narrow it with a filter or scan a smaller folder.</li>
+        <li><b>Player:</b> click any tile for full-screen playback — next/previous, a 5-second slideshow for photos, and a <b>Find cover art</b> button that opens an image search when album art is missing.</li>
+        <li><b>Deep scan:</b> the Media card's <b>Deep scan</b> raises the limit to 1,500 items for large drives.</li>
+        <li><b>DLNA / UPnP server:</b> the hub is also a DLNA media server. On your TV open the source list and pick the HomeNAS name; photos, music and videos from your shares appear there. Toggle it on the Media card — the description address is <code>http://&lt;PC-IP&gt;:8090/dlna/description.xml</code>.</li>
       </ul>
     </div>
   </div>
@@ -238,12 +245,21 @@
   </div>
 
   <div class="section">
-    <h2>Devices — Wake-on-LAN</h2>
+    <h2>Devices — network, power and phones</h2>
     <div class="card">
       <ul class="steps">
         <li><b>Wake all</b> sends the magic packet to every listed device. Each card also has its own <b>Wake</b> button.</li>
         <li><b>+ Add device</b> asks for a name and a MAC address (12 hex characters, colons/dashes allowed). It is saved to <code>devices.ini</code>.</li>
-        <li>This PC appears in machine cards with its own IP; it is filtered out of the wake list so you cannot wake yourself.</li>
+        <li>This PC appears in machine cards with its own IP and MAC; it is filtered out of the wake list so you cannot wake yourself.</li>
+        <li><b>Selecting a machine:</b> click a machine card (or the matching name under <b>LAN machines</b>) and both get the same highlight; the left rail’s <b>Drives</b> card loads that PC’s shared folders.</li>
+        <li><b>IP scanner:</b> the top card lists every device on this LAN (ARP table + ping + common ports), one evenly aligned row each. Each row offers <b>Wake</b>, <b>Open</b> (its web page) and <b>Copy IP</b>. Rows showing <code>8090</code> are other HomeNAS hubs. The <b>make</b> column comes from the MAC address registry.</li>
+        <li><b>Paired phones:</b> a phone paired from the Install tab shows in the scanner under its pairing name with a <b>paired</b> tag — even when it is idle and not answering, where it appears with an “offline” tag and a grey dot.</li>
+        <li><b>DVD drives:</b> an optical drive shows in <b>your own</b> drive list marked <code>DVD</code> (with the disc’s name and free space, or “no disc”). Under another PC it only appears when that machine actually reports an optical drive.</li>
+        <li><b>Renamed disks:</b> if a shared drive’s saved name no longer matches the disk’s real volume label, the rail shows the current label (e.g. a share once named <em>Sep 19 2019 (G:)</em> now reads <em>CARE! (G:)</em>).</li>
+        <li><b>Left rail:</b> click any machine under <b>LAN machines</b> and the <b>Drives</b> card just below switches to that PC's shared folders (it re-reads them live). Click a folder to browse it, or click <b>This PC</b> to get your own disks back. Sleeper PCs show a <b>Wake</b> button instead.</li>
+        <li><b>Peer copy:</b> the “Peer copy — PC to PC” card on the Devices tab copies files from one connected PC to another through this hub — choose FROM and TO, pick files, pick a destination folder. No USB stick, no cloud. The move variant removes the source only after the copy lands.</li>
+        <li><b>Remote power:</b> online PCs from your device list show <b>Restart</b> and <b>Shut down</b>. These run Windows Remote Shutdown against that PC — it needs the same workgroup/account and File and Printer Sharing allowed in its firewall.</li>
+        <li><b>Phone storage:</b> plug a phone into the hub PC over USB, choose <b>File transfer / MTP</b> on the phone, then <b>Detect phone</b> → <b>Import photos &amp; files</b>. DCIM, Pictures, Downloads, Movies, Music and Documents are copied into <code>Shares\Phone import</code>.</li>
       </ul>
       <h3>Making wake actually work</h3>
       <ol>
@@ -256,6 +272,62 @@
   </div>
 
   <div class="section">
+    <h2>Twin panel — two machines in one window</h2>
+    <p class="sub">The fastest way to move folders between PCs: a two-pane commander with a tree and every file action.</p>
+    <div class="card">
+      <ul class="steps">
+        <li><b>Two panes, any two machines:</b> each pane has its own machine dropdown (this PC or any online HomeNAS hub). Open one folder on the left and the destination on the right.</li>
+        <li><b>Selection:</b> click to select, Ctrl+click to add, Shift+click for a range, double-click a folder to open it, double-click a file to preview it.</li>
+        <li><b>Copy and Move:</b> “Copy →” sends the left selection into the right folder; “← Copy” goes the other way. Move works the same but removes the source after the copy succeeds.</li>
+        <li><b>Tree:</b> tick Tree in a pane to show its shared folders as an expandable tree — click any node to jump straight there.</li>
+        <li><b>Right-click menu:</b> Open, Open full page, Download, Copy/Move to the other panel, Rename, Delete — plus New folder, Upload files, Select all and Refresh on empty space.</li>
+        <li><b>Every file type:</b> images, video, audio, PDF and text preview inside the page; “Open full page” streams the original file in a new browser tab. Downloads keep the original name.</li>
+        <li><b>Uploads:</b> the Upload button (or right-click → Upload files) streams the file straight into the active pane's folder, even when that folder is on another PC.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Printers &amp; scanner — Brother DCP-T820DW</h2>
+    <p class="sub">Find the printer, print a test page, and scan straight into your shared folder.</p>
+    <div class="card">
+      <ul class="steps">
+        <li><b>Printers tab</b> scans the LAN with IPP and lists every network printer with model, IP and state. The Brother appears as <b>DCP-T820DW</b> when it is powered on.</li>
+        <li><b>Test print</b> sends a small page to the Windows printer queue that matches the card — install the Brother queue once on this PC for best results.</li>
+        <li><b>Scan a page</b> uses the Windows WIA scanner driver and saves a JPEG into <code>HomeNAS Scans</code> inside your first shared folder — it shows up on the Media wall at once.</li>
+        <li>AirPrint and Mopria from iPads and phones work directly with the DCP-T820DW on the same Wi-Fi; the hub is not needed for that.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Tools — diagnostics, disks and repair guidance</h2>
+    <p class="sub">Read-only system health, plus consoles that open on the hub PC. Nothing changes automatically.</p>
+    <div class="card">
+      <ul class="steps">
+        <li><b>System health</b> (Windows): physical disk health per drive, volume usage, Defender real-time protection, pending reboot, devices with errors and BitLocker state.</li>
+        <li><b>Open on this PC:</b> Disk Management, Device Manager, Event Viewer, Services, Task Manager, Printers, Windows Update, Windows Security and Resource Monitor open on the hub PC itself — handy when you are on the phone.</li>
+        <li><b>Network speed test</b> measures phone-to-hub throughput over Wi-Fi, not internet speed.</li>
+        <li><b>Repair and boot tools are guidance only:</b> SFC/DISM commands, bootrec steps and GRUB installation instructions are listed for you to review and run yourself. HomeNAS never writes to boot sectors or partitions.</li>
+        <li><b>Disk Management</b> here is read-only: it reports every disk and partition; formatting and resizing still happen in Windows Disk Management.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Install — phone app, other PCs, autostart</h2>
+    <div class="card">
+      <ul class="steps">
+        <li><b>Android app:</b> the Install tab and Home download <code>HomeNAS-Phone.apk</code> — a control panel that shows every PC's live status, wakes any of them, and jumps straight into every tab. Allow “install unknown apps” once for the browser you download with.</li>
+        <li><b>Another PC:</b> the Install tab builds and downloads <code>HomeNAS.zip</code> on demand — this folder minus your data, shares and account files. Unzip anywhere, then run <code>HomeNAS.bat</code> or <code>./HomeNAS.sh</code>.</li>
+        <li><b>iPhone / iPad:</b> nothing to install — open the dashboard in Safari and use Share → <b>Add to Home Screen</b>.</li>
+        <li><b>Autostart:</b> the Install tab toggles start-at-sign-in for Windows and Linux, and shows whether it is currently on.</li>
+        <li><b>QR codes:</b> the Install tab shows a QR for the dashboard address so a phone can join in seconds.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="section">
     <h2>Pair your Android phone</h2>
     <p class="sub">A guided way onto the phone: scan once, then the phone is listed here and opens straight into the file manager.</p>
     <div class="card">
@@ -264,7 +336,7 @@
         <li><b>On the phone, join the same Wi-Fi</b> and scan the QR with the camera. No QR? Open <code>http://&lt;PC-IP&gt;:8090/pair</code> and type the 6-digit code.</li>
         <li><b>Name the phone</b> (for example “Pixel 8”), make sure the code matches the PC, then tap <b>Pair this phone</b>.</li>
         <li><b>Tap Open file manager</b> on the success screen. The phone lands in Files at the system drive; the drive picker at the top switches to any other share.</li>
-        <li><b>Manage phones from the PC.</b> Home lists every paired phone with its IP and last-seen time. <b>Forget</b> removes it from the list.</li>
+        <li><b>Manage phones from the PC.</b> Home lists every paired phone with its IP and last-seen time. <b>Rename</b> gives it a clear name (handy when two phones share the LAN) and <b>Forget</b> removes it. Paired phones also appear under <b>LAN machines</b> in the rail — click one to see how to browse files between phone and PC.</li>
         <li><b>Bookmark it.</b> In Chrome, use ⋮ → Add to Home screen so the file manager opens like an app.</li>
       </ul>
       <p class="fine">The pairing code is saved in <code>data\pairings.json</code> and stays the same across restarts. Pairing is a convenience, not a login: the dashboard is already open to your home network, and nothing is exposed to the internet. After 8 wrong codes from one device, pairing pauses for five minutes. Delete <code>data\pairings.json</code> to reset the code and forget every phone.</p>
@@ -276,7 +348,7 @@
     <div class="card">
       <p><b>Web (recommended):</b> connect to the same Wi-Fi and open <code>http://&lt;PC-IP&gt;:8090/</code>. Add it to your home screen for an app-like icon. Everything works: Files, previews, uploads, media wall, drive switching, wake buttons.</p>
       <p><b>SMB (file apps):</b> run <code>Create-Phone-Account.bat</code> once. It creates a LAN-only Windows account called <code>phone</code> and saves the password in <code>phone-account.txt</code>. In a phone file app add an SMB location: host = PC name or IP, user = <code>phone</code>, password from that file. This file is never included in the distributed ZIP.</p>
-      <p><b>Wake app:</b> install <code>apps\HomeWOL.apk</code>. If Android blocks it, allow “install unknown apps” for the browser or file manager you opened it from. It is pre-set to this PC's MAC and broadcast address, and both are editable.</p>
+      <p><b>App:</b> install <code>apps\HomeNAS-Phone.apk</code> (v2.2). If Android blocks it, allow “install unknown apps” for the browser or file manager you opened it from. On first open, tap <b>Change</b> and enter this PC's LAN address (for example <code>http://192.168.1.18:8090</code>); every PC from Devices then appears with live status and a Wake button. Inside the app, <b>Files → Upload files</b> opens Android's own file picker, so you can upload from Downloads, Photos, SD card or any cloud folder on the phone. <b>Upload folder</b> is even simpler: just tap the folder — its whole tree (Camera, Download, WhatsApp…) is copied into the shared folder you are viewing, no file picking needed. Download links (APK, ZIP, files) go to Android's Downloads.</p>
       <p class="fine">Microsoft-account SMB shares ask for the full Microsoft email and the Microsoft password. A Windows PIN never works over SMB. The <code>phone</code> account avoids this entirely.</p>
     </div>
   </div>
@@ -310,7 +382,8 @@
       <tr><td><code>bin\filebrowser.exe</code></td><td>Classic file engine, Windows (optional fallback on :8080).</td></tr>
       <tr><td><code>bin\linux-amd64-filebrowser</code></td><td>Classic engine, Linux x86-64.</td></tr>
       <tr><td><code>bin\linux-arm64-filebrowser</code></td><td>Classic engine, Linux ARM64 (Raspberry Pi 4/5).</td></tr>
-      <tr><td><code>apps\HomeWOL.apk</code></td><td>Android wake app.</td></tr>
+      <tr><td><code>apps\HomeNAS-Phone.apk</code></td><td>Android control panel app — every PC's status, wake, quick access (also at <code>/app.apk</code>).</td></tr>
+      <tr><td><code>tools\phone-pull.ps1</code></td><td>USB/MTP phone import helper used by the Devices tab.</td></tr>
       <tr><td><code>config\sources.txt</code></td><td>Shared-root list (the dashboard edits it for you).</td></tr>
       <tr><td><code>devices.ini</code></td><td>Wake-on-LAN targets.</td></tr>
       <tr><td><code>config\admin-password.txt</code></td><td>Password for the classic :8080 engine.</td></tr>
@@ -319,7 +392,7 @@
       <tr><td><code>Wake-PC.bat [name]</code></td><td>Wake a device from the command line.</td></tr>
       <tr><td><code>Add-Drive.bat [path]</code></td><td>Add a share without the browser.</td></tr>
       <tr><td><code>Show-Network-Info.bat</code></td><td>IPs, MACs and wake status.</td></tr>
-      <tr><td><code>Stop-Server.bat</code> / <code>Start-Server.bat</code></td><td>Stop or start the classic engine; the dashboard is managed by <code>HomeNAS.bat</code>.</td></tr>
+      
     </table>
   </div>
 
@@ -329,6 +402,7 @@
       <tr><th>Symptom</th><th>Fix</th></tr>
       <tr><td>Dashboard does not open</td><td>Run <code>HomeNAS.bat</code> again. Check <code>data\hub.err.log</code>; the most common cause is Python missing on a new PC.</td></tr>
       <tr><td>Files tab is empty</td><td>No folder is open. Click a Quick access chip, or add a folder on Drives. On a phone use the drive dropdown at the top of Files.</td></tr>
+      <tr><td>Twin panel: the other PC has no folders</td><td>That PC must be running HomeNAS (port <code>8090</code> reachable) and have at least one shared folder. Wake it first, run <code>HomeNAS.bat</code> there, and allow the port through its firewall.</td></tr>
       <tr><td>“This folder is a shared drive” on delete</td><td>Expected. Remove the share on Drives; files are untouched and the folder can be re-added any time.</td></tr>
       <tr><td>Upload fails</td><td>Check free space on the target drive and Windows permissions for that folder. Names with <code>\ / : * ? " &lt; &gt; |</code> are refused on purpose.</td></tr>
       <tr><td>Media wall shows few items</td><td>By design: sampling stops at 400 items / 12 s / depth 6. Point the drive selector at a smaller folder or use Files for exact browsing.</td></tr>
@@ -337,13 +411,17 @@
       <tr><td>Mount share fails</td><td>Share must exist and be reachable (<code>\\host\share</code>), the drive letter must be free, and the user/password must be valid for that PC.</td></tr>
       <tr><td>SMB asks for a password forever</td><td>A PIN never works. Use the <code>phone</code> account from <code>phone-account.txt</code>, or the Microsoft email plus Microsoft password.</td></tr>
       <tr><td>Wake does nothing</td><td>Ethernet, BIOS wake enabled, Fast Startup off, correct MAC, sender on the same LAN, broadcast address matching the subnet (e.g. 192.168.1.255).</td></tr>
-      <tr><td>HomeWOL will not install</td><td>Allow “install unknown apps” for the app you open the APK from.</td></tr>
+      <tr><td>HomeNAS Phone will not install</td><td>Allow “install unknown apps” for the app you open the APK from.</td></tr>
+      <tr><td>App still shows one PC</td><td>That is the old HomeWOL apk. Uninstall it and install <code>apps\HomeNAS-Phone.apk</code> (v2.1), then set the hub address in <b>Change</b>.</td></tr>
+      <tr><td>TV does not list HomeNAS</td><td>Turn the DLNA server on in Media, and keep the TV and PC on the same network (not a guest Wi-Fi). Some TVs need a moment before the source appears.</td></tr>
+      <tr><td>Remote shut down: access denied</td><td>The hub PC's Windows account must be an administrator on the target PC, and the target must allow File and Printer Sharing in its firewall.</td></tr>
+      <tr><td>Phone import finds nothing</td><td>Unlock the phone and choose <b>File transfer / MTP</b> (not “Charging only”). Windows may install the MTP driver the first time.</td></tr>
       <tr><td>PDF preview is blank</td><td>Some Android browsers refuse inline PDFs. Download and open it, or use Firefox.</td></tr>
     </table>
   </div>
 
   <div class="foot">
-    <span>HomeNAS v2.1</span><span>·</span><span>Windows &amp; Linux</span><span>·</span><span>Your data never leaves home</span>
+    <span>HomeNAS v2.3</span><span>·</span><span>Windows &amp; Linux</span><span>·</span><span>Your data never leaves home</span>
   </div>
 </div>
 </body>

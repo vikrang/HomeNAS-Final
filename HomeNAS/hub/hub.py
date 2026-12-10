@@ -12,6 +12,9 @@ Stdlib only. Runs on Windows and Linux.
 import argparse
 import ctypes
 import glob
+import hashlib
+import http.client
+import ipaddress
 import json
 import mimetypes
 import os
@@ -20,20 +23,29 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "2.1"
+VERSION = "2.4"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
 WEB = Path(__file__).resolve().parent / "web"
-APK = ROOT / "apps" / "HomeWOL.apk"
+APK = ROOT / "apps" / "HomeNAS-Phone.apk"
+if not APK.is_file():
+    APK = ROOT / "apps" / "HomeWOL.apk"
 IS_WIN = os.name == "nt"
 HUB_PORT = 8090
 
@@ -492,6 +504,11 @@ def local_ips():
     return sorted(ips, key=rank)
 
 
+def primary_ip():
+    ips = local_ips()
+    return ips[0] if ips else "127.0.0.1"
+
+
 def list_disks():
     disks = []
     if IS_WIN:
@@ -620,6 +637,23 @@ def cloud_folders():
                 cands["dropbox"].insert(0, p)
     except Exception:
         pass
+    # MEGA lets you choose any sync folder; its log records the chosen path.
+    try:
+        mega_log = Path(os.environ.get("LOCALAPPDATA", "")) / "Mega Limited" / "MEGAsync" / "logs" / "MEGAsync.log"
+        with open(mega_log, "rb") as f:
+            f.seek(max(0, mega_log.stat().st_size - 524288))
+            tail = f.read().decode("utf-8", "replace")
+        found = re.findall(r'Adding sync[^\r\n]*?for path "([^"]+)"', tail)
+        if found:
+            cands["mega"].insert(0, found[-1])
+    except Exception:
+        pass
+    for od in list(cands["onedrive"]):
+        if od and os.path.isdir(od):
+            cands["mega"].extend([os.path.join(od, "MEGA"),
+                                  os.path.join(od, "Documents", "MEGA")])
+    cands["mega"].extend([os.path.join(home, "Documents", "MEGA"),
+                          os.path.join(home, "Documents", "Mega")])
     out = []
     for pid, name, url in CLOUD_APPS:
         found = _first_dir(cands.get(pid, []))
@@ -648,6 +682,36 @@ def read_sources():
         except Exception:
             pass
         out.append(item)
+    if expose_all_enabled():
+        have = {os.path.normcase(os.path.realpath(s["path"])) for s in out if s["exists"]}
+        for root in _exposed_drive_roots():
+            if os.path.normcase(os.path.realpath(root["path"])) in have:
+                continue
+            out.append(root)
+    return out
+
+
+def expose_all_enabled():
+    return read_text(CONFIG / "expose.txt").strip().lower() in ("1", "on", "true", "yes")
+
+
+def _exposed_drive_roots():
+    out = []
+    try:
+        disks = list_disks()
+    except Exception:
+        return out
+    for d in disks:
+        if d.get("type") not in ("fixed", "usb", "network"):
+            continue
+        letter = re.sub(r":$", "", str(d.get("name") or "")).upper()
+        if not re.match(r"^[A-Z]$", letter) or not os.path.isdir(letter + ":\\"):
+            continue
+        label = str(d.get("label") or "").strip() or "Disk " + letter
+        out.append({"name": "%s (%s:)" % (label, letter), "path": letter + ":\\",
+                    "exists": True, "total": d.get("total") or 0,
+                    "free": d.get("free") or 0, "pct": d.get("pct") or 0,
+                    "whole": True})
     return out
 
 
@@ -672,6 +736,10 @@ def inside_roots(path):
         rr = os.path.normcase(os.path.realpath(root)).rstrip("\\/") + os.sep
         if key == rr or key.startswith(rr):
             return real
+    if expose_all_enabled():
+        drive = os.path.splitdrive(real)[0]
+        if drive and os.path.isdir(drive + os.sep):
+            return real
     return None
 
 
@@ -687,6 +755,9 @@ def fs_entry(path):
 def fs_list(path):
     real = inside_roots(path)
     if not real:
+        drive = os.path.splitdrive(os.path.abspath(path))[0]
+        if drive and not os.path.isdir(drive + os.sep):
+            raise PermissionError("Disk %s is not connected - plug the drive in, then reopen." % drive.upper())
         raise PermissionError("folder is outside the shared drives")
     if not os.path.isdir(real):
         raise FileNotFoundError("folder not found")
@@ -734,6 +805,47 @@ def unique_target(folder, name):
         candidate = os.path.join(folder, "%s (%d)%s" % (base, n, ext))
         n += 1
     return candidate
+
+
+def transfer_entries(paths, dest, move=False):
+    dest_real = inside_roots(dest)
+    if not dest_real or not os.path.isdir(dest_real):
+        raise ValueError("destination folder not found")
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("no items selected")
+    sources = read_sources()
+    done, skipped = [], []
+    for raw in paths[:200]:
+        real = inside_roots(str(raw or ""))
+        if not real or not os.path.exists(real):
+            skipped.append("%s: not found" % raw)
+            continue
+        name = os.path.basename(real.rstrip("\\/")) or real
+        if any(same_path(real, s["path"]) for s in sources):
+            skipped.append("%s: this is a shared root" % name)
+            continue
+        parent = os.path.dirname(real.rstrip("\\/"))
+        if move and same_path(parent, dest_real):
+            skipped.append("%s: already in this folder" % name)
+            continue
+        if os.path.isdir(real):
+            src_key = os.path.normcase(real).rstrip("\\/") + os.sep
+            dst_key = os.path.normcase(dest_real).rstrip("\\/") + os.sep
+            if dst_key.startswith(src_key):
+                skipped.append("%s: cannot go inside itself" % name)
+                continue
+        target = unique_target(dest_real, name)
+        try:
+            if move:
+                shutil.move(real, target)
+            elif os.path.isdir(real):
+                shutil.copytree(real, target, symlinks=True)
+            else:
+                shutil.copy2(real, target)
+            done.append(name)
+        except Exception as e:
+            skipped.append("%s: %s" % (name, e))
+    return {"ok": not skipped, "done": done, "errors": skipped, "dest": dest_real}
 
 
 MEDIA_EXT = {
@@ -871,8 +983,8 @@ def pair_info():
     ip = (local_ips() or ["127.0.0.1"])[0]
     url = "http://%s:%d/pair?code=%s" % (ip, HUB_PORT, data["code"])
     devices = [{"id": d.get("id", ""), "name": d.get("name", "Phone"),
-                "ip": d.get("ip", ""), "paired": d.get("paired", 0),
-                "last": d.get("last", 0)}
+                "ip": d.get("ip", ""), "mac": d.get("mac", ""),
+                "paired": d.get("paired", 0), "last": d.get("last", 0)}
                for d in data["devices"]]
     devices.sort(key=lambda d: d["last"], reverse=True)
     return {"ok": True, "code": data["code"], "url": url,
@@ -894,7 +1006,7 @@ def pair_claim(code, name, ip, ua):
         name = re.sub(r"\s+", " ", str(name or "")).strip()[:40] or "Android phone"
         token = secrets.token_hex(16)
         device = {"id": secrets.token_hex(6), "name": name, "ip": ip or "",
-                  "ua": str(ua or "")[:180], "token": token,
+                  "mac": _arp_ip_mac(ip or ""), "ua": str(ua or "")[:180], "token": token,
                   "paired": now, "last": now}
         data["devices"] = (data["devices"] + [device])[-20:]
         _pair_save(data)
@@ -908,6 +1020,9 @@ def pair_touch(token, ip):
             if secrets.compare_digest(str(d.get("token", "")), str(token or "")):
                 d["last"] = int(time.time())
                 d["ip"] = ip or d.get("ip", "")
+                mac = _arp_ip_mac(d["ip"]) if d["ip"] else ""
+                if mac:
+                    d["mac"] = mac
                 _pair_save(data)
                 return {"ok": True, "id": d["id"], "name": d.get("name", "")}
     return {"ok": False}
@@ -922,6 +1037,20 @@ def pair_forget(device_id):
             return False
         _pair_save(data)
         return True
+
+
+def pair_rename(device_id, name):
+    name = re.sub(r"\s+", " ", str(name or "")).strip()[:40]
+    if not name:
+        return False
+    with _pair_lock:
+        data = _pair_load()
+        for d in data["devices"]:
+            if d.get("id") == device_id:
+                d["name"] = name
+                _pair_save(data)
+                return True
+    return False
 
 
 PAIR_PAGE = """<!doctype html>
@@ -1051,15 +1180,52 @@ def ping(host):
         return False
 
 
+def arp_ips(mac):
+    want = re.sub(r"[^0-9a-f]", "", (mac or "").lower())
+    if len(want) != 12:
+        return []
+    ips = []
+    try:
+        cmd = ["arp", "-a"] if IS_WIN else ["ip", "neigh"]
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=5, creationflags=0x08000000 if IS_WIN else 0)
+        out = p.stdout.decode("mbcs" if IS_WIN else "utf-8", "replace")
+        for ip, raw in re.findall(
+                r"(\d+\.\d+\.\d+\.\d+)\s+((?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})", out):
+            if re.sub(r"[^0-9a-f]", "", raw.lower()) == want:
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
 def read_devices():
     devices = []
     for line in read_text(ROOT / "devices.ini").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        name, mac = line.split("=", 1)
-        devices.append({"name": name.strip(), "mac": mac.strip(),
-                        "online": ping(name.strip())})
+        name, rest = line.split("=", 1)
+        parts = [p.strip() for p in rest.split(",")]
+        mac = parts[0]
+        host = parts[1] if len(parts) > 1 and parts[1] else name.strip()
+        ip = ""
+        try:
+            ip = socket.gethostbyname(host)
+        except OSError:
+            pass
+        online = ping(host)
+        if not online:
+            # Name may not resolve via DNS/NetBIOS; find the PC by MAC in the ARP
+            # table, then confirm it answers ICMP or an SMB port.
+            for cand in arp_ips(mac):
+                if ping(cand) or port_open(445, cand, 0.4) or port_open(139, cand, 0.4):
+                    online = True
+                    ip = ip or cand
+                    break
+        if name.strip().upper() == host_name().upper():
+            ip = primary_ip() or ip
+        devices.append({"name": name.strip(), "mac": mac, "online": online, "ip": ip})
     return devices
 
 
@@ -1078,11 +1244,14 @@ def status_payload():
         "memFreeMB": free,
         "memPct": used_pct,
         "ips": local_ips(),
+        "ip": primary_ip(),
         "fbPort": port,
         "fbUp": port_open(port),
         "hubPort": HUB_PORT,
+        "dlna": dlna_status(),
         "disks": list_disks(),
         "sources": read_sources(),
+        "exposeAll": expose_all_enabled(),
         "devices": read_devices(),
     }
 
@@ -1117,6 +1286,1644 @@ def wake(mac, bcast=None):
     finally:
         s.close()
     return sent
+
+
+# ---------------------------------------------------------------- dlna
+
+DLNA_CFG = CONFIG / "dlna.ini"
+DLNA_DEVICE_TYPE = "urn:schemas-upnp-org:device:MediaServer:1"
+DLNA_CDS_TYPE = "urn:schemas-upnp-org:service:ContentDirectory:1"
+DLNA_CLASS = {"video": "object.item.videoItem",
+              "audio": "object.item.audioItem.musicTrack",
+              "photo": "object.item.imageItem.photo"}
+_ssdp_state = {"ok": False, "error": ""}
+_ssdp_lock = threading.Lock()
+
+
+def _ini(path):
+    out = {}
+    for line in read_text(path).splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def dlna_config():
+    c = _ini(DLNA_CFG)
+    enabled = c.get("enabled", "yes").lower() not in ("no", "0", "false", "off")
+    return {"enabled": enabled, "name": c.get("name") or host_name()}
+
+
+def dlna_set(enabled=None, name=None):
+    cur = dlna_config()
+    if enabled is not None:
+        cur["enabled"] = bool(enabled)
+    if name:
+        cur["name"] = str(name).strip()[:64]
+    ensure_files()
+    write_text(DLNA_CFG, "# HomeNAS media server (DLNA)\nenabled = %s\nname = %s\n" %
+               ("yes" if cur["enabled"] else "no", cur["name"]))
+    return cur
+
+
+def dlna_uuid():
+    p = CONFIG / "dlna.uuid"
+    val = read_text(p).strip()
+    if len(val) >= 8:
+        return val
+    val = str(uuid.uuid4())
+    try:
+        write_text(p, val)
+    except Exception:
+        pass
+    return val
+
+
+def dlna_status():
+    cfg = dlna_config()
+    with _ssdp_lock:
+        ok, err = _ssdp_state["ok"], _ssdp_state["error"]
+    return {"enabled": cfg["enabled"], "name": cfg["name"],
+            "host": primary_ip(), "port": HUB_PORT,
+            "description": "http://%s:%d/dlna/description.xml" % (primary_ip(), HUB_PORT),
+            "ssdp": ok, "error": err}
+
+
+def _xml(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&apos;"))
+
+
+def _dlna_sources():
+    return [s for s in read_sources() if s["exists"]]
+
+
+def _dlna_entries(path, kind, limit=600):
+    """Direct children of a folder: dirs plus media files of one kind."""
+    out = []
+    try:
+        with os.scandir(path) as it:
+            entries = sorted(it, key=lambda e: (not e.is_dir(), e.name.lower()))
+    except OSError:
+        return out
+    for e in entries:
+        if len(out) >= limit:
+            break
+        try:
+            if e.is_dir():
+                if _skip_dir(e.name, e.path):
+                    continue
+                oid = "d:%s:%s" % (kind or "", urllib.parse.quote(e.path, safe=""))
+                out.append({"oid": oid, "title": e.name, "path": e.path,
+                            "dir": True, "kind": kind, "size": 0})
+            else:
+                ext = os.path.splitext(e.name)[1].lower()
+                kk = next((k for k, exts in MEDIA_EXT.items() if ext in exts), None)
+                if not kk or (kind and kk != kind):
+                    continue
+                st = e.stat()
+                out.append({"oid": "f:" + urllib.parse.quote(e.path, safe=""),
+                            "title": e.name, "path": e.path, "dir": False,
+                            "kind": kk, "size": st.st_size})
+        except OSError:
+            continue
+    return out
+
+
+def _dlna_children(oid):
+    sources = _dlna_sources()
+    if oid == "0":
+        return [{"oid": "k:video", "title": "Videos", "dir": True, "kind": "video"},
+                {"oid": "k:audio", "title": "Music", "dir": True, "kind": "audio"},
+                {"oid": "k:photo", "title": "Photos", "dir": True, "kind": "photo"}], "0"
+    if oid.startswith("k:"):
+        kind = oid[2:]
+        kids = [{"oid": "s:%s:%d" % (kind, i), "title": s["name"], "dir": True,
+                 "kind": kind, "path": s["path"]} for i, s in enumerate(sources)]
+        return kids, "0"
+    if oid.startswith("s:"):
+        _, kind, idx = oid.split(":")
+        try:
+            src = sources[int(idx)]
+        except (IndexError, ValueError):
+            return [], "0"
+        return _dlna_entries(src["path"], kind), "k:" + kind
+    if oid.startswith("d:"):
+        _, kind, enc_path = oid.split(":", 2)
+        real = inside_roots(urllib.parse.unquote(enc_path))
+        if not real:
+            return [], "0"
+        return _dlna_entries(real, kind or None), oid
+    return [], "0"
+
+
+def _dlna_object(oid, parent, entry, host):
+    if entry.get("dir"):
+        return ('<container id="%s" parentID="%s" restricted="1" searchable="1">'
+                '<dc:title>%s</dc:title><upnp:class>object.container.storageFolder</upnp:class>'
+                "</container>" % (_xml(oid), _xml(parent), _xml(entry["title"])))
+    path = entry["path"]
+    kind = entry.get("kind") or "video"
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    url = "http://%s:%d/dlna/media?path=%s" % (host, HUB_PORT,
+                                               urllib.parse.quote(path, safe=""))
+    return ('<item id="%s" parentID="%s" restricted="1"><dc:title>%s</dc:title>'
+            '<upnp:class>%s</upnp:class><res protocolInfo="http-get:*:%s:*" size="%d">%s</res>'
+            "</item>" % (_xml(oid), _xml(parent), _xml(entry["title"]),
+                         DLNA_CLASS.get(kind, "object.item"), _xml(mime),
+                         int(entry.get("size") or 0), _xml(url)))
+
+
+def didl_browse(oid):
+    host = primary_ip()
+    entries, parent = _dlna_children(oid)
+    didl = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">')
+    didl += "".join(_dlna_object(e["oid"], oid, e, host) for e in entries)
+    didl += "</DIDL-Lite>"
+    return didl, len(entries), parent
+
+
+def didl_metadata(oid):
+    host = primary_ip()
+    if oid == "0":
+        return ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+                'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+                'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+                '<container id="0" parentID="-1" restricted="1"><dc:title>HomeNAS</dc:title>'
+                "<upnp:class>object.container.storageFolder</upnp:class></container></DIDL-Lite>"), 1
+    if oid.startswith("k:"):
+        title = {"video": "Videos", "audio": "Music", "photo": "Photos"}.get(oid[2:], oid[2:])
+        entry = {"dir": True, "title": title}
+        parent = "0"
+    elif oid.startswith("s:"):
+        _, kind, idx = oid.split(":")
+        try:
+            src = _dlna_sources()[int(idx)]
+            entry = {"dir": True, "title": src["name"]}
+        except (IndexError, ValueError):
+            return "<DIDL-Lite/>", 0
+        parent = "k:" + kind
+    elif oid.startswith(("d:", "f:")):
+        real = inside_roots(urllib.parse.unquote(oid.split(":", 2)[-1]))
+        if not real:
+            return "<DIDL-Lite/>", 0
+        is_dir = os.path.isdir(real)
+        entry = {"dir": is_dir, "title": os.path.basename(real.rstrip("\\/")),
+                 "path": real, "kind": None, "size": 0 if is_dir else os.path.getsize(real)}
+        parent = "0"
+    else:
+        return "<DIDL-Lite/>", 0
+    didl = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">')
+    didl += _dlna_object(oid, parent, entry, host) + "</DIDL-Lite>"
+    return didl, 1
+
+
+DLNA_DESC = """<?xml version="1.0" encoding="utf-8"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+ <specVersion><major>1</major><minor>0</minor></specVersion>
+ <device>
+  <deviceType>{dtype}</deviceType>
+  <friendlyName>{name}</friendlyName>
+  <manufacturer>HomeNAS</manufacturer>
+  <manufacturerURL>https://github.com/vikrang</manufacturerURL>
+  <modelName>HomeNAS Media Server</modelName>
+  <modelNumber>{version}</modelNumber>
+  <UDN>uuid:{udn}</UDN>
+  <serviceList>
+   <service>
+    <serviceType>{cds}</serviceType>
+    <serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId>
+    <SCPDURL>/dlna/cds.xml</SCPDURL>
+    <controlURL>/dlna/cds/control</controlURL>
+    <eventSubURL>/dlna/cds/event</eventSubURL>
+   </service>
+  </serviceList>
+ </device>
+</root>
+"""
+
+DLNA_SCPD = """<?xml version="1.0" encoding="utf-8"?>
+<scpd xmlns="urn:schemas-upnp-org:service-1-0">
+ <specVersion><major>1</major><minor>0</minor></specVersion>
+ <actionList>
+  <action>
+   <name>Browse</name>
+   <argumentList>
+    <argument><name>ObjectID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_ObjectID</relatedStateVariable></argument>
+    <argument><name>BrowseFlag</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_BrowseFlag</relatedStateVariable></argument>
+    <argument><name>Filter</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Filter</relatedStateVariable></argument>
+    <argument><name>StartingIndex</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Index</relatedStateVariable></argument>
+    <argument><name>RequestedCount</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+    <argument><name>SortCriteria</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SortCriteria</relatedStateVariable></argument>
+    <argument><name>Result</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Result</relatedStateVariable></argument>
+    <argument><name>NumberReturned</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+    <argument><name>TotalMatches</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+    <argument><name>UpdateID</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_UpdateID</relatedStateVariable></argument>
+   </argumentList>
+  </action>
+  <action>
+   <name>GetSearchCapabilities</name>
+   <argumentList><argument><name>SearchCaps</name><direction>out</direction><relatedStateVariable>SearchCapabilities</relatedStateVariable></argument></argumentList>
+  </action>
+  <action>
+   <name>GetSortCapabilities</name>
+   <argumentList><argument><name>SortCaps</name><direction>out</direction><relatedStateVariable>SortCapabilities</relatedStateVariable></argument></argumentList>
+  </action>
+  <action>
+   <name>GetSystemUpdateID</name>
+   <argumentList><argument><name>Id</name><direction>out</direction><relatedStateVariable>SystemUpdateID</relatedStateVariable></argument></argumentList>
+  </action>
+ </actionList>
+ <serviceStateTable>
+  <stateVariable sendEvents="no"><name>A_ARG_TYPE_ObjectID</name><dataType>string</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>A_ARG_TYPE_BrowseFlag</name><dataType>string</dataType><allowedValueList><allowedValue>BrowseMetadata</allowedValue><allowedValue>BrowseDirectChildren</allowedValue></allowedValueList></stateVariable>
+  <stateVariable sendEvents="no"><name>A_ARG_TYPE_Filter</name><dataType>string</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>A_ARG_TYPE_SortCriteria</name><dataType>string</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>A_ARG_TYPE_Index</name><dataType>ui4</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>A_ARG_TYPE_Count</name><dataType>ui4</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>A_ARG_TYPE_UpdateID</name><dataType>ui4</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>A_ARG_TYPE_Result</name><dataType>string</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>SearchCapabilities</name><dataType>string</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>SortCapabilities</name><dataType>string</dataType></stateVariable>
+  <stateVariable sendEvents="no"><name>SystemUpdateID</name><dataType>ui4</dataType></stateVariable>
+ </serviceStateTable>
+</scpd>
+"""
+
+
+def dlna_soap(body, host):
+    m = re.search(r"<(?:\w+:)?(\w+)>", body)
+    action = m.group(1) if m else ""
+    fetch = "BrowseMetadata" in body
+    oid = "0"
+    mo = re.search(r"<(?:\w+:)?ObjectID>([^<]*)</", body)
+    if mo and mo.group(1).strip():
+        oid = mo.group(1).strip()
+    if fetch:
+        result, count = didl_metadata(oid)
+    else:
+        result, count, _ = didl_browse(oid)
+    if action == "GetSearchCapabilities":
+        return ('<u:GetSearchCapabilitiesResponse xmlns:u="%s"><SearchCaps></SearchCaps>'
+                "</u:GetSearchCapabilitiesResponse>" % DLNA_CDS_TYPE)
+    if action == "GetSortCapabilities":
+        return ('<u:GetSortCapabilitiesResponse xmlns:u="%s"><SortCaps>dc:title</SortCaps>'
+                "</u:GetSortCapabilitiesResponse>" % DLNA_CDS_TYPE)
+    if action == "GetSystemUpdateID":
+        return ('<u:GetSystemUpdateIDResponse xmlns:u="%s"><Id>1</Id>'
+                "</u:GetSystemUpdateIDResponse>" % DLNA_CDS_TYPE)
+    return ('<u:BrowseResponse xmlns:u="%s"><Result>%s</Result>'
+            "<NumberReturned>%d</NumberReturned><TotalMatches>%d</TotalMatches>"
+            "<UpdateID>1</UpdateID></u:BrowseResponse>" % (DLNA_CDS_TYPE, _xml(result), count, count))
+
+
+SSDP_GROUP = "239.255.255.250"
+SSDP_PORT = 1900
+
+
+def _ssdp_ip_for(remote):
+    ips = local_ips()
+    prefix = remote.rsplit(".", 1)[0]
+    for ip in ips:
+        if ip.rsplit(".", 1)[0] == prefix:
+            return ip
+    return ips[0] if ips else "127.0.0.1"
+
+
+def _ssdp_headers(u, ip, st):
+    loc = "http://%s:%d/dlna/description.xml" % (ip, HUB_PORT)
+    return ("LOCATION: %s\r\nSERVER: Windows/10 UPnP/1.0 HomeNAS/%s\r\n"
+            "ST: %s\r\nUSN: uuid:%s::%s\r\n" % (loc, VERSION, st, u, st))
+
+
+class DlnaAdvertiser(threading.Thread):
+    daemon = True
+
+    def run(self):
+        u = dlna_uuid()
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("", SSDP_PORT))
+        except OSError as e:
+            with _ssdp_lock:
+                _ssdp_state["error"] = "UDP 1900 busy: %s" % e
+            log("SSDP bind failed: %r" % e)
+            return
+        joined = []
+        for ip in local_ips():
+            try:
+                mreq = socket.inet_aton(SSDP_GROUP) + socket.inet_aton(ip)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                joined.append(ip)
+            except OSError:
+                pass
+        with _ssdp_lock:
+            _ssdp_state["ok"] = True
+            _ssdp_state["error"] = "" if joined else "joined no interfaces"
+        log("SSDP listening on %s" % (", ".join(joined) or "no interface"))
+        last = 0.0
+        while True:
+            if not dlna_config()["enabled"]:
+                time.sleep(2)
+                continue
+            now = time.time()
+            if now - last > 240:
+                self._notify(u, joined)
+                last = now
+            try:
+                sock.settimeout(1.0)
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                continue
+            text = data.decode("latin-1", "replace")
+            if not text.startswith("M-SEARCH"):
+                continue
+            st = ""
+            m = re.search(r"(?im)^ST:\s*(\S+)", text)
+            if m:
+                st = m.group(1).strip()
+            known = ("ssdp:all", "upnp:rootdevice", "uuid:" + u, DLNA_DEVICE_TYPE)
+            if st not in known:
+                continue
+            ip = _ssdp_ip_for(addr[0])
+            targets = ["upnp:rootdevice", "uuid:" + u, DLNA_DEVICE_TYPE] if st == "ssdp:all" else [st]
+            for t in targets:
+                msg = ("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\n"
+                       "DATE: %s\r\nEXT:\r\n%s\r\n" %
+                       (time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime()),
+                        _ssdp_headers(u, ip, t)))
+                try:
+                    sock.sendto(msg.encode(), addr)
+                except OSError:
+                    pass
+
+    def _notify(self, u, joined):
+        sts = ["upnp:rootdevice", "uuid:" + u, DLNA_DEVICE_TYPE]
+        try:
+            out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            out.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        except OSError:
+            return
+        for ip in joined:
+            try:
+                out.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                               socket.inet_aton(ip))
+            except OSError:
+                pass
+            for st in sts:
+                msg = ("NOTIFY * HTTP/1.1\r\nHOST: %s:%d\r\nCACHE-CONTROL: max-age=1800\r\n"
+                       "NT: %s\r\nNTS: ssdp:alive\r\n%s\r\n" %
+                       (SSDP_GROUP, SSDP_PORT, st, _ssdp_headers(u, ip, st)))
+                try:
+                    out.sendto(msg.encode(), (SSDP_GROUP, SSDP_PORT))
+                except OSError:
+                    pass
+        out.close()
+
+
+_advertiser = None
+
+
+def start_dlna():
+    global _advertiser
+    if _advertiser is None:
+        _advertiser = DlnaAdvertiser()
+        _advertiser.start()
+
+
+# ---------------------------------------------------------------- lan scan
+
+_lan_cache = {"ts": 0.0, "data": None}
+_lan_lock = threading.Lock()
+ARP_RE = re.compile(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})\s+(\w+)", re.I)
+
+
+def _arp_ip_mac(ip):
+    for hi, mac in _arp_rows():
+        if hi == ip:
+            return mac
+    return ""
+
+
+def _arp_rows():
+    rows = []
+    try:
+        if IS_WIN:
+            cmd = ["arp", "-a"]
+            flags = 0x08000000
+        else:
+            cmd = ["ip", "neigh"]
+            flags = 0
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=6, creationflags=flags)
+        out = p.stdout.decode("mbcs" if IS_WIN else "utf-8", "replace")
+        for line in out.splitlines():
+            m = ARP_RE.search(line)
+            if m and m.group(3).lower() in ("dynamic", "reachable", "stale", "delay", "probe"):
+                rows.append((m.group(1), m.group(2).upper().replace(":", "-")))
+    except Exception:
+        pass
+    return rows
+
+
+def _nbt_name(ip):
+    if not IS_WIN:
+        return ""
+    try:
+        p = subprocess.run(["nbtstat", "-A", ip], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=1.5,
+                           creationflags=0x08000000)
+        out = p.stdout.decode("mbcs", "replace")
+        m = re.search(r"^\s*(\S+?)<00>\s+UNIQUE", out, re.M)
+        if m and m.group(1).upper() != host_name().upper():
+            return m.group(1).strip()
+    except Exception:
+        pass
+    return ""
+
+
+PROBE_PORTS = (445, 3389, 631, 9100, 515, 8090, 80, 443)
+
+
+def _probe_ports(ip):
+    open_ports = []
+    def one(port):
+        s = socket.socket()
+        s.settimeout(0.18)
+        try:
+            s.connect((ip, port))
+            return port
+        except OSError:
+            return None
+        finally:
+            s.close()
+    with ThreadPoolExecutor(len(PROBE_PORTS)) as ex:
+        for hit in ex.map(one, PROBE_PORTS):
+            if hit:
+                open_ports.append(hit)
+    return open_ports
+
+
+def _ping_quiet(ip, wait=400):
+    try:
+        if IS_WIN:
+            cmd = ["ping", "-n", "1", "-w", str(wait), ip]
+            flags = 0x08000000
+        else:
+            cmd = ["ping", "-c", "1", "-W", "1", ip]
+            flags = 0
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=2, creationflags=flags)
+        out = p.stdout.decode("ascii", "ignore").lower()
+        return p.returncode == 0 and "ttl=" in out
+    except Exception:
+        return False
+
+
+_OUI = None
+_OUI_LOCK = threading.Lock()
+_VENDOR_NOISE = re.compile(
+    r"(?i)[,\.\s]*\b(co\.,?\s*ltd|coltd|inc|corp|corporation|company|llc|ltd|limited|"
+    r"gmbh(\s*&\s*co\.?\s*kg)?|b\.?v|s\.?a|s\.?p\.?a|pty\.?\s*ltd|pte\.?\s*ltd)\.?$")
+
+
+def _oui_table():
+    global _OUI
+    if _OUI is None:
+        with _OUI_LOCK:
+            if _OUI is None:
+                table = {}
+                try:
+                    with open(Path(__file__).resolve().parent / "oui.csv", encoding="utf-8",
+                              errors="replace") as f:
+                        for line in f:
+                            if line.startswith("#"):
+                                continue
+                            prefix, sep, vendor = line.rstrip("\n").partition(",")
+                            if sep and len(prefix) == 6:
+                                table[prefix.upper()] = vendor.strip()
+                except Exception:
+                    pass
+                _OUI = table
+    return _OUI
+
+
+def oui_vendor(mac):
+    clean = re.sub(r"[^0-9A-Fa-f]", "", mac or "").upper()
+    if len(clean) < 6:
+        return ""
+    name = _oui_table().get(clean[:6], "")
+    if not name:
+        return ""
+    name = _VENDOR_NOISE.sub("", name).strip(" ,.")
+    if len(name) > 30:
+        cut = name.rfind(" ", 0, 30)
+        name = name[:cut if cut > 12 else 30].rstrip(" ,-") + "…"
+    return name
+
+
+def lan_scan(force=False):
+    with _lan_lock:
+        if not force and _lan_cache["data"] and time.time() - _lan_cache["ts"] < 20:
+            return _lan_cache["data"]
+    ips = local_ips()
+    primary = ips[0] if ips else ""
+    subnet = ".".join(primary.split(".")[:3]) if primary else ""
+    arp = {ip: mac for ip, mac in _arp_rows()}
+    alive = set(arp)
+    if subnet:
+        pool = ["%s.%d" % (subnet, i) for i in range(1, 255)]
+        with ThreadPoolExecutor(64) as ex:
+            for ip, up in zip(pool, ex.map(_ping_quiet, pool)):
+                if up:
+                    alive.add(ip)
+    hosts = []
+    def build(ip):
+        ports = _probe_ports(ip)
+        name = ""
+        if 445 in ports or 3389 in ports or 139 in ports:
+            name = _nbt_name(ip) or ""
+        kind = "device"
+        if 631 in ports or 9100 in ports or 515 in ports:
+            kind = "printer"
+        elif ip == primary:
+            kind = "nas"
+        elif 8090 in ports:
+            kind = "nas"
+        elif 3389 in ports:
+            kind = "pc"
+        elif 445 in ports or 139 in ports:
+            kind = "file"
+        elif 80 in ports or 443 in ports:
+            kind = "gateway"
+        return {"ip": ip, "mac": arp.get(ip, ""), "name": name or ip,
+                "hostname": name, "kind": kind, "ports": sorted(ports),
+                "vendor": oui_vendor(arp.get(ip, "")), "this": ip == primary}
+    with ThreadPoolExecutor(24) as ex:
+        hosts = list(ex.map(build, sorted(alive, key=lambda x: int(x.rsplit(".", 1)[-1]))))
+    for h in hosts:
+        if h["this"]:
+            h["name"] = host_name()
+            h["hostname"] = host_name()
+            if not h["mac"]:
+                h["mac"] = local_mac() or ""
+            if h["mac"] and not h["vendor"]:
+                h["vendor"] = oui_vendor(h["mac"])
+    norm_mac = lambda m: re.sub(r"[^0-9A-Fa-f]", "", str(m or "")).upper()
+    by_mac = {norm_mac(h["mac"]): h for h in hosts if h["mac"]}
+    by_ip = {h["ip"]: h for h in hosts}
+    for d in _pair_load().get("devices", []):
+        name = re.sub(r"\s+", " ", str(d.get("name") or "")).strip() or "Android phone"
+        h = by_mac.get(norm_mac(d.get("mac"))) or by_ip.get(str(d.get("ip") or ""))
+        if h is None:
+            ip = str(d.get("ip") or "")
+            if not ip:
+                continue
+            h = {"ip": ip, "mac": d.get("mac") or "", "name": name, "hostname": name,
+                 "kind": "phone", "ports": [], "vendor": oui_vendor(d.get("mac") or ""),
+                 "this": False, "paired": name, "away": True}
+            hosts.append(h)
+            by_ip[ip] = h
+        else:
+            h["kind"] = "phone"
+            h["paired"] = name
+            if not h.get("hostname"):
+                h["name"] = h["hostname"] = name
+            if not h.get("mac") and d.get("mac"):
+                h["mac"] = d.get("mac")
+    hosts.sort(key=lambda h: (int(h["ip"].rsplit(".", 1)[-1])
+                              if h["ip"].count(".") == 3 and h["ip"].rsplit(".", 1)[-1].isdigit() else 999))
+    data = {"subnet": subnet + ".0/24" if subnet else "",
+            "scanned": int(time.time()), "hosts": hosts}
+    with _lan_lock:
+        _lan_cache["ts"] = time.time()
+        _lan_cache["data"] = data
+    return data
+
+
+# ---------------------------------------------------------------- updates
+
+UPDATE_FEED = "https://raw.githubusercontent.com/vikrang/HomeNAS-Final/main/HomeNAS/version.json"
+_update_cache = {"ts": 0.0, "data": None}
+_update_lock = threading.Lock()
+
+
+def _ver_tuple(v):
+    parts = [int(x) for x in re.findall(r"\d+", str(v))[:4]]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def _fetch_json(url, timeout=3):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "HomeNAS/" + VERSION})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def update_info():
+    return {"ok": True, "version": VERSION, "host": host_name(),
+            "hubPort": HUB_PORT, "zip": "http://%s:%d/download/HomeNAS.zip"
+            % (primary_ip(), HUB_PORT)}
+
+
+def update_check(force=False):
+    with _update_lock:
+        now = time.time()
+        if not force and _update_cache["data"] and now - _update_cache["ts"] < 600:
+            return _update_cache["data"]
+        best = {"version": VERSION, "label": host_name(), "url": "", "zip": ""}
+        feed = _fetch_json(UPDATE_FEED)
+        if feed and feed.get("version"):
+            cand = {"version": str(feed["version"]), "label": "GitHub",
+                    "url": "https://github.com/vikrang/HomeNAS-Final",
+                    "zip": feed.get("zip") or ""}
+            if _ver_tuple(cand["version"]) > _ver_tuple(best["version"]):
+                best = cand
+        try:
+            hosts = [h for h in lan_scan(False).get("hosts", [])
+                     if h.get("ip") and not h.get("this") and 8090 in (h.get("ports") or [])]
+        except Exception:
+            hosts = []
+
+        def probe(h):
+            d = _fetch_json("http://%s:8090/update.json" % h["ip"], timeout=2)
+            if d and d.get("version"):
+                ip = h["ip"]
+                return {"version": str(d["version"]),
+                        "label": d.get("host") or h.get("name") or ip,
+                        "url": "http://%s:8090/" % ip,
+                        "zip": "http://%s:8090/download/HomeNAS.zip" % ip}
+            return None
+
+        if hosts:
+            with ThreadPoolExecutor(12) as ex:
+                for cand in ex.map(probe, hosts):
+                    if cand and _ver_tuple(cand["version"]) > _ver_tuple(best["version"]):
+                        best = cand
+        data = {"ok": True, "current": VERSION, "latest": best["version"],
+                "update": _ver_tuple(best["version"]) > _ver_tuple(VERSION),
+                "source": best["label"], "url": best["url"], "zip": best["zip"],
+                "checked": int(now)}
+        _update_cache["ts"] = now
+        _update_cache["data"] = data
+        return data
+
+
+# ---------------------------------------------------------------- printers
+
+_printer_cache = {"ts": 0.0, "data": None}
+_printer_lock = threading.Lock()
+IPP_STATE = {3: "idle", 4: "printing", 5: "stopped"}
+IPP_TAGS = set([0x21, 0x23])
+
+
+def ipp_attrs(ip, timeout=2.5, path="/ipp/print"):
+    def attr(tag, name, value):
+        n = name.encode()
+        v = value.encode()
+        return bytes([tag]) + struct.pack(">H", len(n)) + n + struct.pack(">H", len(v)) + v
+    body = b"\x02\x00" + struct.pack(">HI", 0x000B, 1) + b"\x01"
+    body += attr(0x47, "attributes-charset", "utf-8")
+    body += attr(0x48, "attributes-natural-language", "en")
+    body += attr(0x45, "printer-uri", "ipp://%s%s" % (ip, path))
+    body += b"\x03"
+    req = urllib.request.Request("http://%s:631%s" % (ip, path), data=body,
+                                 headers={"Content-Type": "application/ipp"})
+    raw = urllib.request.urlopen(req, timeout=timeout).read()
+    attrs = {}
+    pos = 8
+    while pos < len(raw):
+        tag = raw[pos]
+        pos += 1
+        if tag == 0x03 or pos >= len(raw):
+            break
+        if tag < 0x10:
+            continue
+        if pos + 2 > len(raw):
+            break
+        nlen = struct.unpack(">H", raw[pos:pos + 2])[0]
+        pos += 2
+        name = raw[pos:pos + nlen].decode("utf-8", "replace")
+        pos += nlen
+        if pos + 2 > len(raw):
+            break
+        vlen = struct.unpack(">H", raw[pos:pos + 2])[0]
+        pos += 2
+        val = raw[pos:pos + vlen]
+        pos += vlen
+        if tag in IPP_TAGS and vlen == 4:
+            attrs[name] = struct.unpack(">i", val)[0]
+        elif tag == 0x21:
+            attrs[name] = int(val[0]) if val else 0
+        else:
+            attrs[name] = val.decode("utf-8", "replace").strip()
+    return attrs
+
+
+def discover_printers(force=False):
+    with _printer_lock:
+        if not force and _printer_cache["data"] is not None and time.time() - _printer_cache["ts"] < 60:
+            return _printer_cache["data"]
+    lan = lan_scan()
+    out = []
+    for h in lan["hosts"]:
+        ports = set(h["ports"])
+        if not (ports & {631, 9100, 515}):
+            continue
+        info = {}
+        if 631 in ports:
+            try:
+                info = ipp_attrs(h["ip"])
+            except Exception:
+                info = {}
+        state = info.get("printer-state")
+        reasons = info.get("printer-state-reasons", "")
+        out.append({
+            "ip": h["ip"], "mac": h["mac"],
+            "name": (info.get("printer-info") or info.get("printer-name")
+                     or h["hostname"] or "Network printer"),
+            "model": info.get("printer-make-and-model", ""),
+            "state": IPP_STATE.get(state, "ready" if state is None else "state %s" % state),
+            "reasons": "" if reasons in ("none", "") else reasons,
+            "ipp": bool(info), "raw": 9100 in ports,
+            "web": "http://%s/" % h["ip"],
+        })
+    data = {"printers": out, "scanned": int(time.time())}
+    with _printer_lock:
+        _printer_cache["ts"] = time.time()
+        _printer_cache["data"] = data
+    return data
+
+
+def print_test_page(name=""):
+    if not IS_WIN:
+        return False, "Printing from the hub needs Windows with the printer installed.", ""
+    safe = re.sub(r"[^A-Za-z0-9 _\-.]", "", (name or ""))[:60]
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "$p=$null;"
+          "if('%s'){$p=Get-Printer|Where-Object{$_.Name -like '*%s*' -or $_.DriverName -like '*%s*'}|Select-Object -First 1};"
+          "if(-not $p){$p=Get-Printer|Where-Object{$_.Default -eq $true}|Select-Object -First 1};"
+          "if(-not $p){'no printer';exit 2};"
+          "$p.Name;"
+          "'HomeNAS test page - %s - ' + (Get-Date).ToString('dd MMM yyyy HH:mm') | Out-Printer -Name $p.Name"
+          % (safe, safe, safe, host_name()))
+    try:
+        p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=40, creationflags=0x08000000)
+        out = p.stdout.decode("mbcs", "replace").strip()
+        if p.returncode == 2:
+            return False, "No Windows printer is installed on this PC. Add the Brother queue first.", out
+        if p.returncode != 0:
+            return False, "Print failed: " + (out or "exit %d" % p.returncode), out
+        printer = out.splitlines()[0].strip() if out else ""
+        return True, "Sent a test page to %s" % (printer or "the default printer"), out
+    except Exception as e:
+        return False, "Print failed: %r" % e, ""
+
+
+# ---------------------------------------------------------------- scanner
+
+def scan_page():
+    if not IS_WIN:
+        raise ValueError("Scanning from the hub needs Windows with the Brother driver installed")
+    src = next((s for s in read_sources() if s["exists"]), None)
+    if not src:
+        raise ValueError("Add a shared folder first, then scan")
+    out_dir = Path(src["path"]) / "HomeNAS Scans"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / ("scan-%s.jpg" % time.strftime("%Y%m%d-%H%M%S"))
+    ps1 = ROOT / "tools" / "scan.ps1"
+    if not ps1.is_file():
+        raise ValueError("tools/scan.ps1 is missing from this install")
+    try:
+        p = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", str(ps1), "-Out", str(out)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=90, creationflags=0x08000000)
+        msg = p.stdout.decode("mbcs", "replace").strip()
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Scanner did not answer within 90 seconds")
+    if not out.is_file() or out.stat().st_size < 1024:
+        raise RuntimeError(msg or "No scanner found. Install the Brother scanner driver (WIA) first.")
+    return {"ok": True, "path": str(out), "name": out.name,
+            "dir": str(out_dir), "size": out.stat().st_size}
+
+
+# ---------------------------------------------------------------- remote power
+
+_RHOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.\-_]{0,62})$")
+SHUTDOWN_RC = {
+    5: "Access denied — the hub PC needs an administrator account on that PC (same Windows account or a domain admin).",
+    53: "That PC was not found on the network.",
+    1115: "Windows is shutting down already.",
+    1722: "The remote procedure call failed — the other PC may be asleep, or Remote Shutdown is blocked by its firewall.",
+}
+
+
+def remote_power(host, action="shutdown", force=False):
+    host = (host or "").strip()
+    if not _RHOST_RE.match(host):
+        raise ValueError("invalid PC name or IP")
+    if action not in ("shutdown", "restart", "abort"):
+        raise ValueError("unknown power action")
+    if not IS_WIN:
+        return {"ok": False, "error": "Remote power control from the hub needs Windows."}
+    if action == "abort":
+        args = ["shutdown.exe", "/a", "/m", "\\\\" + host]
+    else:
+        args = ["shutdown.exe", "/m", "\\\\" + host, "/s" if action == "shutdown" else "/r",
+                "/t", "10", "/c", "HomeNAS: %s requested" % action]
+        if force:
+            args.append("/f")
+    try:
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=20, creationflags=0x08000000)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "No answer from %s within 20 s — it may be off or blocking RPC." % host}
+    out = p.stdout.decode("mbcs", "replace").strip()
+    if p.returncode == 0:
+        return {"ok": True, "host": host, "action": action,
+                "message": "%s: %s scheduled in 10 seconds." % (host, "shutdown" if action == "shutdown" else action)}
+    hint = SHUTDOWN_RC.get(p.returncode)
+    return {"ok": False, "error": out or hint or ("shutdown.exe failed (code %s)" % p.returncode),
+            "hint": hint or ""}
+
+
+# ---------------------------------------------------------------- phone storage
+
+def _phone_script(mode, name="", dest=""):
+    ps1 = ROOT / "tools" / "phone-pull.ps1"
+    if not ps1.is_file():
+        raise RuntimeError("tools/phone-pull.ps1 is missing from this install")
+    args = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1),
+            "-Mode", mode]
+    if name:
+        args += ["-Name", name]
+    if dest:
+        args += ["-Dest", dest]
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       timeout=25 if mode == "list" else 1260, creationflags=0x08000000)
+    raw = p.stdout.decode("mbcs", "replace").strip()
+    line = raw.splitlines()[-1] if raw else ""
+    try:
+        data = json.loads(line)
+    except ValueError:
+        err = p.stderr.decode("mbcs", "replace").strip() or raw
+        raise RuntimeError(err or "phone script returned no answer")
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error") or "phone operation failed")
+    return data
+
+
+def phone_devices():
+    if not IS_WIN:
+        return {"ok": False, "error": "USB phone access needs the Windows hub."}
+    try:
+        return _phone_script("list")
+    except Exception as e:
+        return {"ok": False, "error": str(e), "devices": []}
+
+
+def phone_import(name=""):
+    if not IS_WIN:
+        raise ValueError("USB phone access needs the Windows hub.")
+    src = next((s for s in read_sources() if s["exists"]), None)
+    dest = (Path(src["path"]) if src else ROOT / "Shares") / "Phone import"
+    dest.mkdir(parents=True, exist_ok=True)
+    data = _phone_script("import", name=name, dest=str(dest))
+    data["dest"] = str(dest)
+    return data
+
+
+# ---------------------------------------------------------------- peer copy
+
+_PEER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.\-_]{0,62})$")
+
+
+def _peer_base(host):
+    host = (host or "").strip()
+    if not _PEER_HOST_RE.match(host):
+        raise ValueError("invalid PC name or IP")
+    try:
+        ip = socket.gethostbyname(host)
+        addr = ipaddress.ip_address(ip)
+    except (OSError, ValueError):
+        raise ValueError("PC not found on the network")
+    if not (addr.is_private or addr.is_loopback or addr.is_link_local):
+        raise ValueError("only machines on the home LAN can be reached")
+    return "http://%s:%d" % (host, HUB_PORT)
+
+
+def _peer_is_self(host):
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    try:
+        ip = socket.gethostbyname(h)
+    except OSError:
+        ip = ""
+    return h in ("127.0.0.1", "localhost", host_name().lower()) or (bool(ip) and ip in local_ips())
+
+
+def _peer_json(url, timeout=20):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _fresh_drive_names(sources, disks):
+    labels = {}
+    for d in disks or []:
+        letter = re.sub(r":$", "", str(d.get("name") or "")).upper()
+        if letter:
+            labels[letter] = str(d.get("label") or "").strip()
+    out = []
+    for s in sources or []:
+        s = dict(s)
+        nm = re.match(r"^(.+?)\s*\(([A-Za-z]):\)\s*$", str(s.get("name") or ""))
+        pm = re.match(r"^([A-Za-z]):[\\/]?$", str(s.get("path") or ""))
+        if nm and pm and nm.group(2).upper() == pm.group(1).upper():
+            label = labels.get(pm.group(1).upper(), "")
+            if label and label.lower() != nm.group(1).strip().lower():
+                s["name"] = "%s (%s:)" % (label, pm.group(1).upper())
+        out.append(s)
+    return out
+
+
+def peer_roots(host):
+    if _peer_is_self(host):
+        return {"ok": True, "host": host_name(), "self": True, "sources": read_sources()}
+    st = _peer_json(_peer_base(host) + "/api/status")
+    sources = st.get("sources") or []
+    optical = {re.sub(r":$", "", str(d.get("name") or "")).upper()
+               for d in (st.get("disks") or []) if d.get("type") == "dvd"}
+    if optical:
+        def not_optical(s):
+            m = re.match(r"^([A-Za-z]):[\\/]?$", str(s.get("path") or ""))
+            return not (m and m.group(1).upper() in optical)
+        sources = [s for s in sources if not_optical(s)]
+    sources = _fresh_drive_names(sources, st.get("disks"))
+    return {"ok": True, "host": st.get("host") or host, "self": False,
+            "sources": sources}
+
+
+def peer_browse(host, path):
+    if _peer_is_self(host):
+        return fs_list(path)
+    return _peer_json(_peer_base(host) + "/api/fs/list?path="
+                      + urllib.parse.quote(path or "", safe=""))
+
+
+def _join_remote(parent, name):
+    parent = parent or ""
+    if not parent:
+        return name
+    if "\\" in parent or re.match(r"^[A-Za-z]:", parent):
+        return parent.rstrip("\\/") + "\\" + name
+    return parent.rstrip("/") + "/" + name
+
+
+def _peer_mkdir(host, parent, name):
+    body = json.dumps({"path": parent, "name": name}).encode()
+    req = urllib.request.Request(_peer_base(host) + "/api/fs/mkdir", data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            data = json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            data = {}
+        if e.code == 409:
+            return {"ok": True, "exists": True}
+        raise RuntimeError(data.get("error") or "could not create folder on %s" % host)
+
+
+def _peer_upload(host, dest_dir, name, size, reader):
+    conn = http.client.HTTPConnection(host, HUB_PORT, timeout=300)
+    try:
+        q = "/api/fs/upload?dir=%s&name=%s" % (urllib.parse.quote(dest_dir, safe=""),
+                                               urllib.parse.quote(name, safe=""))
+        conn.putrequest("POST", q)
+        conn.putheader("X-HomeNAS", "1")
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("Content-Length", str(size))
+        conn.endheaders()
+        left = size
+        while left > 0:
+            chunk = reader(min(1048576, left))
+            if not chunk:
+                raise RuntimeError("source file ended early")
+            conn.send(chunk)
+            left -= len(chunk)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "replace")
+        try:
+            data = json.loads(raw or "{}")
+        except ValueError:
+            data = {}
+        if resp.status != 200 or not data.get("ok"):
+            raise RuntimeError(data.get("error") or "upload failed (%d)" % resp.status)
+    finally:
+        conn.close()
+
+
+def _peer_copy_item(src_host, src_self, path, name, is_dir,
+                    dst_host, dst_self, dest_dir, depth, state):
+    if depth > 12:
+        raise RuntimeError("folder tree is too deep")
+    name = safe_name(name)
+    if is_dir:
+        if dst_self:
+            child = os.path.join(dest_dir, name)
+            os.makedirs(child, exist_ok=True)
+        else:
+            _peer_mkdir(dst_host, dest_dir, name)
+            child = _join_remote(dest_dir, name)
+        if src_self:
+            listing = fs_list(path)
+        else:
+            listing = _peer_json(_peer_base(src_host) + "/api/fs/list?path="
+                                 + urllib.parse.quote(path, safe=""), timeout=30)
+        for e in listing.get("entries") or []:
+            if e.get("dir") and e.get("name") in JUNK_DIRS:
+                continue
+            _peer_copy_item(src_host, src_self, e.get("path") or "", e.get("name") or "",
+                            bool(e.get("dir")), dst_host, dst_self, child, depth + 1, state)
+        return
+    if src_self:
+        real = inside_roots(path)
+        if not real or not os.path.isfile(real):
+            raise RuntimeError("source file not found")
+        if dst_self:
+            shutil.copy2(real, unique_target(dest_dir, name))
+        else:
+            with open(real, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size <= 0:
+                    raise RuntimeError("empty file skipped")
+                _peer_upload(dst_host, dest_dir, name, size, f.read)
+    else:
+        conn = http.client.HTTPConnection(src_host, HUB_PORT, timeout=120)
+        try:
+            conn.request("GET", "/api/fs/file?path=" + urllib.parse.quote(path, safe=""))
+            resp = conn.getresponse()
+            if resp.status not in (200, 206):
+                raise RuntimeError("source download failed (%d)" % resp.status)
+            size = int(resp.getheader("Content-Length") or 0)
+            if dst_self:
+                target = unique_target(dest_dir, name)
+                with open(target, "wb") as out:
+                    while True:
+                        chunk = resp.read(1048576)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+            elif size <= 0:
+                raise RuntimeError("empty file skipped")
+            else:
+                _peer_upload(dst_host, dest_dir, name, size, resp.read)
+        finally:
+            conn.close()
+    state["files"] += 1
+
+
+def peer_fs(host, op, path, name=""):
+    if op not in ("mkdir", "rename", "delete"):
+        raise ValueError("unknown file operation")
+    if _peer_is_self(host):
+        real = inside_roots(path)
+        if not real or not os.path.exists(real):
+            raise ValueError("item not found")
+        if op == "delete":
+            if any(same_path(real, s["path"]) for s in read_sources()):
+                raise ValueError("this folder is a shared drive; remove it from Drives instead")
+            if os.path.isdir(real):
+                shutil.rmtree(real)
+            else:
+                os.remove(real)
+            return {"ok": True}
+        if op == "mkdir":
+            if not os.path.isdir(real):
+                raise ValueError("folder not found")
+            target = os.path.join(real, safe_name(name))
+            if os.path.exists(target):
+                raise ValueError("already exists")
+            os.makedirs(target)
+            return {"ok": True, "entry": fs_entry(target)}
+        parent = os.path.dirname(real.rstrip("\\/"))
+        if not inside_roots(parent):
+            raise ValueError("not allowed")
+        target = os.path.join(parent, safe_name(name))
+        if os.path.exists(target) and not same_path(target, real):
+            raise ValueError("a file with that name already exists")
+        os.rename(real, target)
+        return {"ok": True, "entry": fs_entry(target)}
+    body = json.dumps({"path": path, "name": name}).encode()
+    req = urllib.request.Request(_peer_base(host) + "/api/fs/" + op, data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            data = json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            data = {}
+        raise ValueError(data.get("error") or ("operation failed (HTTP %d)" % e.code))
+    except urllib.error.URLError as e:
+        raise ValueError("could not reach %s: %s" % (host, e.reason))
+
+
+def peer_copy(from_host, to_host, items, dest_dir, move=False):
+    if not isinstance(items, list) or not items:
+        raise ValueError("select at least one file or folder")
+    if len(items) > 200:
+        raise ValueError("copy at most 200 items at once")
+    src_self = _peer_is_self(from_host)
+    dst_self = _peer_is_self(to_host)
+    if not src_self:
+        _peer_base(from_host)
+    if not dst_self:
+        _peer_base(to_host)
+    if dst_self:
+        real = inside_roots(dest_dir)
+        if not real or not os.path.isdir(real):
+            raise ValueError("destination folder not found")
+        dest_dir = real
+    else:
+        info = _peer_json(_peer_base(to_host) + "/api/fs/list?path="
+                          + urllib.parse.quote(dest_dir or "", safe=""))
+        if not info.get("ok"):
+            raise ValueError("destination folder not found")
+        dest_dir = info.get("path") or dest_dir
+    roots = {os.path.normcase(str(s.get("path") or "").rstrip("\\/")).lower()
+             for s in (peer_roots(from_host).get("sources") or [])}
+    done, errors, state = [], [], {"files": 0}
+    for item in items[:200]:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        name = str(item.get("name") or "")
+        is_dir = bool(item.get("dir"))
+        if os.path.normcase(path.rstrip("\\/")).lower() in roots:
+            errors.append("%s: that is a shared root — open it and pick folders inside" % (name or path))
+            continue
+        try:
+            _peer_copy_item(from_host, src_self, path, name, is_dir,
+                            to_host, dst_self, dest_dir, 0, state)
+            done.append(name)
+            if move:
+                try:
+                    peer_fs(from_host, "delete", path)
+                except Exception as e:
+                    errors.append("%s: copied, but could not remove the source — %s" % (name, e))
+        except Exception as e:
+            errors.append("%s: %s" % (name or path, e))
+    return {"ok": not errors, "done": done, "errors": errors,
+            "files": state["files"], "dest": dest_dir, "moved": bool(move)}
+
+
+def peer_upload(host, dest_dir, name, reader, length):
+    """Stream an upload into host:dest_dir. reader(n) returns up to n bytes."""
+    name = safe_name(name)
+    if _peer_is_self(host):
+        folder = inside_roots(dest_dir)
+        if not folder or not os.path.isdir(folder):
+            raise ValueError("target folder not found")
+        target = unique_target(folder, name)
+        left = length
+        with open(target, "wb") as out:
+            while left > 0:
+                chunk = reader(min(1048576, left))
+                if not chunk:
+                    break
+                out.write(chunk)
+                left -= len(chunk)
+        if left:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+            raise ValueError("upload interrupted")
+        return fs_entry(target)
+    u = urllib.parse.urlsplit(_peer_base(host))
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=300)
+    try:
+        qs = urllib.parse.urlencode({"dir": dest_dir, "name": name})
+        conn.putrequest("POST", "/api/fs/upload?" + qs)
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("X-HomeNAS", "1")
+        conn.putheader("Content-Length", str(length))
+        conn.endheaders()
+        left = length
+        while left > 0:
+            chunk = reader(min(1048576, left))
+            if not chunk:
+                break
+            conn.send(chunk)
+            left -= len(chunk)
+        resp = conn.getresponse()
+        body = resp.read()
+    except (OSError, http.client.HTTPException) as e:
+        raise ValueError("could not reach %s: %s" % (host, e))
+    finally:
+        conn.close()
+    if left:
+        raise ValueError("upload interrupted")
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        data = {}
+    if resp.status >= 400 or data.get("ok") is False:
+        raise ValueError(data.get("error") or ("upload failed (HTTP %d)" % resp.status))
+    return data.get("entry") or {}
+
+
+# ---------------------------------------------------------------- album art
+
+ART_DIR = DATA / "artcache"
+_ART_MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png"}
+
+
+def _syncsafe(b):
+    n = 0
+    for x in b:
+        n = (n << 7) | (x & 0x7F)
+    return n
+
+
+def _id3_text(payload):
+    if not payload:
+        return ""
+    enc = payload[0]
+    data = payload[1:]
+    try:
+        if enc == 1:
+            s = data.decode("utf-16", "replace")
+        elif enc == 2:
+            s = data.decode("utf-16-be", "replace")
+        elif enc == 3:
+            s = data.decode("utf-8", "replace")
+        else:
+            s = data.decode("latin-1", "replace")
+    except Exception:
+        return ""
+    return s.split("\x00", 1)[0].strip()
+
+
+def id3_tags(path):
+    tags = {"artist": "", "album": "", "title": ""}
+    art = None
+    try:
+        with open(path, "rb") as f:
+            head = f.read(10)
+            if len(head) < 10 or head[:3] != b"ID3":
+                return tags, art
+            ver = head[3]
+            size = _syncsafe(head[6:10])
+            data = f.read(size)
+        pos = 0
+        while pos + 10 <= len(data):
+            fid = data[pos:pos + 4]
+            if fid == b"\x00\x00\x00\x00":
+                break
+            if ver == 4:
+                fsize = _syncsafe(data[pos + 4:pos + 8])
+            else:
+                fsize = struct.unpack(">I", data[pos + 4:pos + 8])[0]
+            flags = data[pos + 8:pos + 10]
+            body = data[pos + 10:pos + 10 + fsize]
+            pos += 10 + fsize
+            if not body:
+                continue
+            key = {b"TIT2": "title", b"TPE1": "artist", b"TALB": "album"}.get(fid)
+            if key:
+                tags[key] = _id3_text(body)
+            elif fid == b"APIC" and art is None:
+                enc = body[0]
+                rest = body[1:]
+                zero = b"\x00\x00" if enc in (1, 2) else b"\x00"
+                sep = rest.find(zero)
+                if sep < 0:
+                    continue
+                mime = rest[:sep].decode("latin-1", "replace")
+                p = sep + len(zero) + 1
+                dsep = rest.find(zero, p)
+                if dsep < 0:
+                    dsep = p
+                art = (mime or "image/jpeg", rest[dsep + len(zero):])
+    except Exception:
+        pass
+    return tags, art
+
+
+def _guess_query(name):
+    base = os.path.splitext(name)[0]
+    base = re.sub(r"^\s*\d{1,3}[\s._-]+", "", base)
+    base = re.sub(r"[_]+", " ", base).replace("  ", " ").strip()
+    return base
+
+
+def album_art(path):
+    """Return (bytes, mime) for a track's cover, fetching from iTunes if needed."""
+    real = inside_roots(path)
+    if not real or not os.path.isfile(real):
+        return None
+    try:
+        st = os.stat(real)
+    except OSError:
+        return None
+    key = hashlib.sha1(("%s|%d|%d" % (os.path.normcase(real), st.st_size,
+                                      int(st.st_mtime))).encode()).hexdigest()
+    ART_DIR.mkdir(parents=True, exist_ok=True)
+    meta_file = ART_DIR / (key + ".json")
+    meta = None
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            meta = None
+    if meta is None:
+        tags, embedded = id3_tags(real)
+        meta = {"artist": tags["artist"], "album": tags["album"],
+                "title": tags["title"], "file": "", "mime": "", "searched": False}
+        if embedded:
+            mime, blob = embedded
+            ext = _ART_MIME_EXT.get(mime, ".jpg")
+            name = key + ext
+            (ART_DIR / name).write_bytes(blob)
+            meta.update({"file": name, "mime": mime, "searched": True})
+        else:
+            title = tags["title"] or _guess_query(os.path.basename(real))
+            artist = tags["artist"]
+            term = ("%s %s" % (artist, tags["album"])).strip() if tags["album"] else \
+                   ("%s %s" % (artist, title)).strip()
+            if term:
+                try:
+                    q = urllib.parse.quote(term)
+                    url = ("https://itunes.apple.com/search?term=%s&entity=album&limit=1" % q)
+                    with urllib.request.urlopen(url, timeout=6) as r:
+                        data = json.load(r)
+                    results = data.get("results") or []
+                    art_url = results[0].get("artworkUrl100") if results else ""
+                    if art_url:
+                        art_url = art_url.replace("100x100bb", "600x600bb")
+                        with urllib.request.urlopen(art_url, timeout=8) as r:
+                            blob = r.read(4000000)
+                        name = key + ".jpg"
+                        (ART_DIR / name).write_bytes(blob)
+                        meta.update({"file": name, "mime": "image/jpeg",
+                                     "album": meta["album"] or results[0].get("collectionName", ""),
+                                     "artist": meta["artist"] or results[0].get("artistName", "")})
+                except Exception:
+                    pass
+            meta["searched"] = True
+        try:
+            meta_file.write_text(json.dumps(meta), encoding="utf-8")
+        except Exception:
+            pass
+    if meta.get("file"):
+        f = ART_DIR / meta["file"]
+        if f.is_file():
+            return f.read_bytes(), (meta.get("mime") or "image/jpeg")
+    return None
+
+
+def art_meta(path):
+    real = inside_roots(path)
+    if not real or not os.path.isfile(real):
+        return {}
+    tags, _ = id3_tags(real)
+    return {"artist": tags["artist"], "album": tags["album"], "title": tags["title"],
+            "query": " ".join(x for x in (tags["artist"], tags["album"], tags["title"]) if x).strip()
+                     or _guess_query(os.path.basename(real))}
+
+
+# ---------------------------------------------------------------- install
+
+ZIP_SKIP_DIRS = {"data", "config", "Shares", "__pycache__", ".git", ".venv"}
+ZIP_SKIP_FILES = {"devices.ini", "access-info.txt", "phone-account.txt", ".seltest.log"}
+
+
+def _zip_anchor_mtime():
+    newest = 0.0
+    for rel in ("hub/hub.py", "hub/web/app.js", "hub/web/index.html", "hub/web/style.css"):
+        p = ROOT / rel
+        if p.is_file():
+            newest = max(newest, p.stat().st_mtime)
+    return newest
+
+
+def _build_zip():
+    target = ROOT.parent / "HomeNAS-Final.zip"
+    try:
+        if target.is_file() and target.stat().st_mtime >= _zip_anchor_mtime():
+            return target
+        tmp = target.with_name("HomeNAS-Final.building.zip")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for dirpath, dirnames, filenames in os.walk(ROOT):
+                dirnames[:] = [d for d in dirnames if d not in ZIP_SKIP_DIRS]
+                for f in filenames:
+                    if f in ZIP_SKIP_FILES or f.endswith((".log", ".pyc")):
+                        continue
+                    full = Path(dirpath) / f
+                    try:
+                        z.write(full, "HomeNAS/" + full.relative_to(ROOT).as_posix())
+                    except OSError:
+                        continue
+        os.replace(tmp, target)
+        return target
+    except OSError as e:
+        log("could not build install zip: %r" % e)
+        return None
+
+
+def deliverable_zip():
+    z = _build_zip()
+    if z:
+        return z
+    for p in (ROOT.parent / "HomeNAS-Final.zip", ROOT / "HomeNAS-Final.zip"):
+        if p.is_file():
+            return p
+    return None
+
+
+# ---------------------------------------------------------------- autostart
+
+def _win_startup_bat():
+    return (Path(os.environ.get("APPDATA", str(Path.home()))) /
+            "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "HomeNAS Hub.bat")
+
+
+def _win_startup_lnk():
+    return _win_startup_bat().with_suffix(".lnk")
+
+
+def _linux_units():
+    home = Path.home()
+    return (home / ".config" / "systemd" / "user" / "homenas.service",
+            home / ".config" / "autostart" / "homenas.desktop")
+
+
+def autostart_status():
+    if IS_WIN:
+        p = _win_startup_bat()
+        lnk = _win_startup_lnk()
+        present = p if p.is_file() else (lnk if lnk.is_file() else p)
+        return {"ok": True, "supported": True, "enabled": p.is_file() or lnk.is_file(),
+                "method": "Windows Startup folder", "path": str(present),
+                "command": "HomeNAS.bat starts hidden at sign-in"}
+    svc, desk = _linux_units()
+    has_systemd = bool(shutil.which("systemctl"))
+    enabled = svc.is_file() if has_systemd else desk.is_file()
+    return {"ok": True, "supported": True, "enabled": enabled,
+            "method": "systemd user service" if has_systemd else "XDG autostart",
+            "path": str(svc if has_systemd else desk),
+            "command": "systemctl --user status homenas" if has_systemd else "runs at desktop login"}
+
+
+def autostart_set(enabled):
+    if IS_WIN:
+        p = _win_startup_bat()
+        lnk = _win_startup_lnk()
+        if enabled:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            write_text(p, '@echo off\r\nstart "" /min "%s"\r\n' % (ROOT / "HomeNAS.bat"))
+            if lnk.is_file():
+                lnk.unlink()
+        else:
+            for f in (p, lnk):
+                if f.is_file():
+                    f.unlink()
+        return autostart_status()
+    svc, desk = _linux_units()
+    py = sys.executable or "python3"
+    hub_py = ROOT / "hub" / "hub.py"
+    if enabled:
+        if shutil.which("systemctl"):
+            svc.parent.mkdir(parents=True, exist_ok=True)
+            write_text(svc, "[Unit]\nDescription=HomeNAS hub\nAfter=network-online.target\n\n"
+                            "[Service]\nType=simple\nWorkingDirectory=%s\nExecStart=%s %s --no-open\n"
+                            "Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
+                            % (ROOT, py, hub_py))
+            subprocess.run(["systemctl", "--user", "daemon-reload"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["systemctl", "--user", "enable", "--now", "homenas.service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            desk.parent.mkdir(parents=True, exist_ok=True)
+            write_text(desk, "[Desktop Entry]\nType=Application\nName=HomeNAS\n"
+                             "Exec=%s %s --no-open\nPath=%s\nX-GNOME-Autostart-enabled=true\n"
+                             % (py, hub_py, ROOT))
+    else:
+        if svc.is_file():
+            subprocess.run(["systemctl", "--user", "disable", "--now", "homenas.service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                svc.unlink()
+            except OSError:
+                pass
+        if desk.is_file():
+            try:
+                desk.unlink()
+            except OSError:
+                pass
+    return autostart_status()
+
+
+# ---------------------------------------------------------------- windows tools
+
+TOOLS = {
+    "diskmgmt": ("Disk Management", "diskmgmt.msc"),
+    "devmgmt": ("Device Manager", "devmgmt.msc"),
+    "eventvwr": ("Event Viewer", "eventvwr.msc"),
+    "services": ("Services", "services.msc"),
+    "taskmgr": ("Task Manager", "taskmgr.exe"),
+    "printers": ("Printers & scanners", "ms-settings:printers"),
+    "windowsupdate": ("Windows Update", "ms-settings:windowsupdate"),
+    "security": ("Windows Security", "windowsdefender:"),
+    "resmon": ("Resource Monitor", "resmon.exe"),
+}
+_sysinfo_cache = {"ts": 0.0, "data": None, "error": ""}
+_sysinfo_lock = threading.Lock()
+
+SYSINFO_PS = r"""
+$ErrorActionPreference='SilentlyContinue'
+$out=@{}
+$out.disks=@(Get-PhysicalDisk | ForEach-Object { [pscustomobject]@{
+  name=[string]$_.FriendlyName; media=[string]$_.MediaType; health=[string]$_.HealthStatus;
+  status=[string]$_.OperationalStatus; size=[int64]$_.Size} })
+$out.volumes=@(Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { [pscustomobject]@{
+  letter=[string]$_.DriveLetter; label=[string]$_.FileSystemLabel; fs=[string]$_.FileSystem;
+  health=[string]$_.HealthStatus; size=[int64]$_.Size; free=[int64]$_.SizeRemaining} })
+$pending=$false
+if(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'){$pending=$true}
+if(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'){$pending=$true}
+$out.pendingReboot=$pending
+$def=$null
+$m=Get-MpComputerStatus
+if($m){ $def=@{av=[bool]$m.AntivirusEnabled;rt=[bool]$m.RealTimeProtectionEnabled;
+  sig=[string]$m.AntivirusSignatureLastUpdated} }
+$out.defender=$def
+$out.deviceErrors=@(Get-PnpDevice -Status Error | Select-Object -First 12 | ForEach-Object { [string]$_.FriendlyName })
+$out.bitlocker=@(Get-BitLockerVolume | Select-Object -First 8 | ForEach-Object { [pscustomobject]@{
+  mount=[string]$_.MountPoint; status=[string]$_.ProtectionStatus} })
+$out | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def sysinfo(force=False):
+    if not IS_WIN:
+        return {"ok": False, "error": "Windows tools are available on the Windows hub only"}
+    with _sysinfo_lock:
+        if not force and _sysinfo_cache["data"] is not None and time.time() - _sysinfo_cache["ts"] < 120:
+            return _sysinfo_cache["data"]
+        try:
+            p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
+                                "-ExecutionPolicy", "Bypass", "-Command", SYSINFO_PS],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=30, creationflags=0x08000000)
+            raw = p.stdout.decode("mbcs", "replace").strip()
+            data = json.loads(raw) if raw else {}
+            data = {"ok": True, "disks": data.get("disks") or [],
+                    "volumes": data.get("volumes") or [],
+                    "pendingReboot": bool(data.get("pendingReboot")),
+                    "defender": data.get("defender"),
+                    "deviceErrors": data.get("deviceErrors") or [],
+                    "bitlocker": data.get("bitlocker") or [],
+                    "scanned": int(time.time())}
+            _sysinfo_cache.update({"ts": time.time(), "data": data, "error": ""})
+        except Exception as e:
+            data = {"ok": False, "error": "could not read Windows status: %r" % e}
+            _sysinfo_cache.update({"ts": time.time(), "data": data, "error": str(e)})
+        return data
+
+
+def open_tool(key):
+    if not IS_WIN:
+        raise ValueError("Windows tools can only be opened on the hub PC")
+    item = TOOLS.get(str(key or ""))
+    if not item:
+        raise ValueError("unknown tool")
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-Command",
+                      "Start-Process '%s'" % item[1]],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=0x08000000)
+    return item[0]
 
 
 # ---------------------------------------------------------------- http
@@ -1216,6 +3023,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Disposition", "%s; filename*=UTF-8''%s" % (disp, urllib.parse.quote(name)))
         if code == 206:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        if getattr(self, "_dlna", False):
+            self.send_header("transferMode.dlna.org", "Streaming")
+            self.send_header("contentFeatures.dlna.org",
+                             "DLNA.ORG_OP=01;DLNA.ORG_CI=0;"
+                             "DLNA.ORG_FLAGS=01700000000000000000000000000000")
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
@@ -1232,6 +3044,135 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _serve_zip(self):
+        z = deliverable_zip()
+        if not z:
+            self._json({"ok": False, "error": "HomeNAS-Final.zip is not next to this install"}, 404)
+            return
+        size = z.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", 'attachment; filename="HomeNAS-Final.zip"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            with open(z, "rb") as f:
+                while True:
+                    chunk = f.read(524288)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _soap(self, inner):
+        xml = ('<?xml version="1.0" encoding="utf-8"?>'
+               '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+               's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+               "<s:Body>%s</s:Body></s:Envelope>" % inner)
+        self._send(200, xml, 'text/xml; charset="utf-8"')
+
+    def _peer_serve_file(self):
+        q = self._query()
+        host = (q.get("host") or [""])[0]
+        fpath = (q.get("path") or [""])[0]
+        inline = (q.get("inline") or ["0"])[0] == "1"
+        if _peer_is_self(host):
+            self._serve_file()
+            return
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(host, HUB_PORT, timeout=120)
+            req = "/api/fs/file?path=" + urllib.parse.quote(fpath, safe="")
+            if inline:
+                req += "&inline=1"
+            headers = {}
+            if self.headers.get("Range"):
+                headers["Range"] = self.headers.get("Range")
+            conn.request("GET", req, headers=headers)
+            resp = conn.getresponse()
+            self.send_response(resp.status)
+            for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                v = resp.getheader(h)
+                if v:
+                    self.send_header(h, v)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        except Exception as e:
+            try:
+                self._json({"ok": False, "error": "peer file: %s" % e}, 502)
+            except Exception:
+                pass
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _peer_text(self):
+        q = self._query()
+        host = (q.get("host") or [""])[0]
+        fpath = (q.get("path") or [""])[0]
+        if _peer_is_self(host):
+            real = inside_roots(fpath)
+            if not real or not os.path.isfile(real):
+                self._json({"ok": False, "error": "file not found"}, 404)
+                return
+            with open(real, "rb") as f:
+                raw = f.read(262144)
+            if b"\x00" in raw[:4096]:
+                self._json({"ok": False, "error": "binary file"}, 415)
+                return
+            self._json({"ok": True, "text": raw.decode("utf-8", "replace"),
+                        "truncated": os.path.getsize(real) > len(raw)})
+            return
+        try:
+            data = _peer_json(_peer_base(host) + "/api/fs/text?path="
+                              + urllib.parse.quote(fpath, safe=""))
+            self._json(data)
+        except urllib.error.HTTPError as e:
+            try:
+                data = json.loads(e.read().decode("utf-8", "replace"))
+            except Exception:
+                data = {"ok": False, "error": "HTTP %d" % e.code}
+            self._json(data, e.code)
+        except Exception as e:
+            self._json({"ok": False, "error": "peer text: %s" % e}, 502)
+
+    def do_HEAD(self):
+        path = self.path.split("?")[0]
+        if path == "/dlna/media":
+            q = self._query()
+            real = inside_roots((q.get("path") or [""])[0])
+            if real and os.path.isfile(real):
+                size = os.path.getsize(real)
+                ctype = mimetypes.guess_type(real)[0] or "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("transferMode.dlna.org", "Streaming")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                return
+        self.send_response(200 if path == "/" else 404)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
     def do_GET(self):
         path = self.path.split("?")[0]
         try:
@@ -1246,8 +3187,14 @@ class Handler(BaseHTTPRequestHandler):
             elif path in ("/guide", "/guide.html"):
                 self._file(ROOT / "START-HERE.html", "text/html; charset=utf-8")
             elif path == "/app.apk":
-                self._send(200, Path(APK).read_bytes(), "application/vnd.android.package-archive",
-                           {"Content-Disposition": 'attachment; filename="HomeWOL.apk"'})
+                apk = Path(APK)
+                if not apk.is_file():
+                    self._json({"ok": False,
+                                "error": "Phone app is not bundled with this install. "
+                                         "Reinstall from HomeNAS-Final.zip."}, 404)
+                    return
+                self._send(200, apk.read_bytes(), "application/vnd.android.package-archive",
+                           {"Content-Disposition": 'attachment; filename="HomeNAS-Phone.apk"'})
             elif path == "/pair":
                 self._send(200, PAIR_PAGE, "text/html; charset=utf-8")
             elif path == "/vendor/qrcode.js":
@@ -1256,8 +3203,94 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(pair_info())
             elif path == "/api/status":
                 self._json(status_payload())
+            elif path == "/update.json":
+                self._json(update_info())
+            elif path == "/api/update":
+                self._json(update_check(force=(self._query().get("force") or ["0"])[0] == "1"))
             elif path == "/api/cloud":
                 self._json({"providers": cloud_folders()})
+            elif path == "/manifest.webmanifest":
+                self._file(WEB / "manifest.webmanifest",
+                           "application/manifest+json; charset=utf-8")
+            elif path == "/download/HomeNAS.zip":
+                self._serve_zip()
+            elif path == "/dlna/description.xml":
+                cfg = dlna_config()
+                self._send(200, DLNA_DESC.format(
+                    dtype=DLNA_DEVICE_TYPE, name=_xml(cfg["name"]),
+                    version=VERSION, udn=dlna_uuid(), cds=DLNA_CDS_TYPE),
+                    "text/xml; charset=utf-8")
+            elif path == "/dlna/cds.xml":
+                self._send(200, DLNA_SCPD, "text/xml; charset=utf-8")
+            elif path == "/dlna/media":
+                self._dlna = True
+                self._serve_file()
+            elif path == "/api/dlna":
+                self._json(dlna_status())
+            elif path == "/api/lan/scan":
+                self._json(lan_scan(force=(self._query().get("force") or ["0"])[0] == "1"))
+            elif path == "/api/peer/roots":
+                q = self._query()
+                try:
+                    self._json(peer_roots((q.get("host") or [""])[0]))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    self._json({"ok": False, "error": "peer: %s" % e}, 502)
+            elif path == "/api/peer/browse":
+                q = self._query()
+                try:
+                    self._json(peer_browse((q.get("host") or [""])[0],
+                                           (q.get("path") or [""])[0]))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except (PermissionError, FileNotFoundError) as e:
+                    self._json({"ok": False, "error": str(e)}, 404)
+                except Exception as e:
+                    self._json({"ok": False, "error": "peer: %s" % e}, 502)
+            elif path == "/api/peer/file":
+                self._peer_serve_file()
+            elif path == "/api/peer/text":
+                self._peer_text()
+            elif path == "/api/printers":
+                self._json(discover_printers(
+                    force=(self._query().get("force") or ["0"])[0] == "1"))
+            elif path == "/api/phone":
+                self._json(phone_devices())
+            elif path == "/api/sysinfo":
+                self._json(sysinfo(force=(self._query().get("force") or ["0"])[0] == "1"))
+            elif path == "/api/autostart":
+                self._json(autostart_status())
+            elif path == "/api/speedtest":
+                size = min(max(int((self._query().get("kb") or ["2048"])[0] or 2048), 64), 65536) * 1024
+                blob = os.urandom(min(size, 1048576))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    left = size
+                    while left > 0:
+                        chunk = blob if left > len(blob) else blob[:left]
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            elif path == "/api/art":
+                q = self._query()
+                p = (q.get("path") or [""])[0]
+                if (q.get("meta") or ["0"])[0] == "1":
+                    self._json({"ok": True, **art_meta(p)})
+                else:
+                    art = album_art(p)
+                    if not art:
+                        self._json({"ok": False, "error": "no album art"}, 404)
+                    else:
+                        self._send(200, art[0], art[1],
+                                   {"Cache-Control": "private, max-age=86400"})
             elif path == "/api/fs/list":
                 q = self._query()
                 self._json(fs_list((q.get("path") or [""])[0]))
@@ -1278,9 +3311,15 @@ class Handler(BaseHTTPRequestHandler):
                                     "truncated": os.path.getsize(real) > len(raw)})
             elif path == "/api/media":
                 q = self._query()
+                try:
+                    limit = int((q.get("limit") or ["400"])[0])
+                except ValueError:
+                    limit = 400
+                limit = max(1, min(1500, limit))
                 self._json({"ok": True, "items": scan_media(
                     (q.get("root") or [""])[0],
-                    (q.get("kind") or ["all"])[0])})
+                    (q.get("kind") or ["all"])[0],
+                    limit=limit)})
             else:
                 self._send(404, "not found", "text/plain; charset=utf-8")
         except PermissionError as e:
@@ -1291,6 +3330,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+
+        if path == "/dlna/cds/control":
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                inner = dlna_soap(raw.decode("utf-8", "replace"),
+                                  self.headers.get("Host") or primary_ip())
+            except Exception as e:
+                log("dlna soap failed: %r" % e)
+                self._send(500, "error", "text/plain; charset=utf-8")
+                return
+            self._soap(inner)
+            return
 
         if path == "/api/fs/upload":
             if self.headers.get("X-HomeNAS") != "1":
@@ -1329,6 +3380,28 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)}, 400)
             return
 
+        if path == "/api/peer/upload":
+            if self.headers.get("X-HomeNAS") != "1":
+                self._json({"ok": False, "error": "upload header missing"}, 403)
+                return
+            try:
+                q = self._query()
+                host = (q.get("host") or [""])[0]
+                ddir = (q.get("dir") or [""])[0]
+                name = (q.get("name") or [""])[0]
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    self._json({"ok": False, "error": "empty upload"}, 400)
+                    return
+                entry = peer_upload(host, ddir, name, self.rfile.read, length)
+                self._json({"ok": True, "entry": entry})
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)}, 400)
+            except Exception as e:
+                log("peer upload failed: %r" % e)
+                self._json({"ok": False, "error": str(e)}, 500)
+            return
+
         ctype = (self.headers.get("Content-Type") or "").lower()
         if "application/json" not in ctype:
             self._json({"ok": False, "error": "JSON body expected"}, 415)
@@ -1361,6 +3434,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 os.rename(real, target)
                 self._json({"ok": True, "entry": fs_entry(target)})
+            elif path in ("/api/fs/copy", "/api/fs/move"):
+                try:
+                    self._json(transfer_entries(data.get("paths"),
+                                                str(data.get("dest") or ""),
+                                                path == "/api/fs/move"))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
             elif path == "/api/fs/delete":
                 real = inside_roots(str(data.get("path") or ""))
                 if not real or not os.path.exists(real):
@@ -1374,6 +3454,62 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     os.remove(real)
                 self._json({"ok": True})
+            elif path == "/api/dlna":
+                cfg = dlna_set(enabled=data.get("enabled"), name=data.get("name"))
+                _lan_cache["ts"] = 0
+                self._json({"ok": True, **dlna_status(), "saved": cfg})
+            elif path == "/api/autostart":
+                self._json(autostart_set(bool(data.get("enabled"))))
+            elif path == "/api/printer/test":
+                ok, msg, raw = print_test_page(str(data.get("name") or ""))
+                self._json({"ok": ok, "message": msg, "raw": raw}, 200 if ok else 500)
+            elif path == "/api/scanner/scan":
+                try:
+                    self._json(scan_page())
+                except (ValueError, RuntimeError) as e:
+                    self._json({"ok": False, "error": str(e)}, 500)
+            elif path == "/api/tool/open":
+                try:
+                    label = open_tool(str(data.get("tool") or ""))
+                    self._json({"ok": True, "message": "%s opened on %s" % (label, host_name())})
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+            elif path == "/api/remote/power":
+                try:
+                    r = remote_power(str(data.get("host") or ""),
+                                     str(data.get("action") or "shutdown"),
+                                     bool(data.get("force")))
+                    self._json(r, 200 if r.get("ok") else 500)
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+            elif path == "/api/phone/import":
+                try:
+                    self._json(phone_import(str(data.get("name") or "")))
+                except (ValueError, RuntimeError) as e:
+                    self._json({"ok": False, "error": str(e)}, 500)
+            elif path == "/api/peer/copy":
+                try:
+                    self._json(peer_copy(str(data.get("from_host") or ""),
+                                         str(data.get("to_host") or ""),
+                                         data.get("items"),
+                                         str(data.get("dest_dir") or ""),
+                                         bool(data.get("move"))))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    log("peer copy failed: %r" % e)
+                    self._json({"ok": False, "error": str(e)}, 500)
+            elif path == "/api/peer/fs":
+                try:
+                    self._json(peer_fs(str(data.get("host") or ""),
+                                       str(data.get("op") or ""),
+                                       str(data.get("path") or ""),
+                                       str(data.get("name") or "")))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    log("peer fs failed: %r" % e)
+                    self._json({"ok": False, "error": str(e)}, 500)
             elif path == "/api/pair/claim":
                 try:
                     result = pair_claim(str(data.get("code") or ""),
@@ -1393,6 +3529,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, "devices": pair_info()["devices"]})
                 else:
                     self._json({"ok": False, "error": "phone not found"}, 404)
+            elif path == "/api/pair/rename":
+                if pair_rename(str(data.get("id") or ""), str(data.get("name") or "")):
+                    self._json({"ok": True, "devices": pair_info()["devices"]})
+                else:
+                    self._json({"ok": False, "error": "phone not found or empty name"}, 400)
             elif path == "/api/devices/add":
                 add_device(str(data.get("name") or ""), str(data.get("mac") or ""))
                 self._json({"ok": True, "devices": read_devices()})
@@ -1462,6 +3603,12 @@ class Handler(BaseHTTPRequestHandler):
                 write_text(CONFIG / "sources.txt", "\n".join(kept) + "\n")
                 ok, msg = restart_engine()
                 self._json({"ok": True, "restarted": ok, "message": msg})
+            elif path == "/api/expose":
+                on = bool(data.get("on"))
+                write_text(CONFIG / "expose.txt", "1" if on else "0")
+                log("expose-all drives %s" % ("on" if on else "off"))
+                self._json({"ok": True, "exposeAll": on,
+                            "sources": read_sources()})
             elif path == "/api/server/restart":
                 ok, msg = restart_engine()
                 self._json({"ok": ok, "message": msg})
@@ -1514,6 +3661,10 @@ def main():
         log("hub already running? %r" % e)
         return 0
     log("hub listening on %d" % args.port)
+    try:
+        start_dlna()
+    except Exception as e:
+        log("dlna start failed: %r" % e)
     if not args.no_open:
         try:
             import webbrowser

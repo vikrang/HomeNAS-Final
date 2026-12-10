@@ -54,18 +54,8 @@ function Add-SourceLine([string]$name, [string]$target) {
     Write-Host ('Added: ' + $name + ' | ' + $target) -ForegroundColor Green
 }
 
-function Restart-Server {
-    $portText = Get-Content -LiteralPath (Join-Path $Root 'config\port.txt') -Raw -ErrorAction SilentlyContinue
-    if ($null -eq $portText) { $portText = '8080' }
-    $portText = $portText.Trim()
-    if ($portText -notmatch '^\d+$') { $portText = '8080' }
-    $listening = Get-NetTCPConnection -LocalPort ([int]$portText) -State Listen -ErrorAction SilentlyContinue
-    if ($listening) {
-        Write-Host 'Restarting the file server...' -ForegroundColor Cyan
-        & taskkill.exe /IM filebrowser.exe /F | Out-Null
-        Start-Sleep -Seconds 2
-    }
-    Start-Process (Join-Path $Root 'Open-FileManager.bat')
+function Open-Dashboard {
+    Start-Process (Join-Path $Root 'HomeNAS.bat')
 }
 
 function Add-Path([string]$inputPath) {
@@ -88,7 +78,7 @@ function Add-Path([string]$inputPath) {
         $name = New-UniqueName $leaf
         Add-SourceLine $name $full
     }
-    Restart-Server
+    Open-Dashboard
 }
 
 if ($Path) {
@@ -172,4 +162,4 @@ foreach ($row in $picked) {
     $name = New-UniqueName $base
     Add-SourceLine $name ($row.Letter + '\')
 }
-Restart-Server
+Open-Dashboard

@@ -1,10 +1,4 @@
-$Root = Split-Path $PSScriptRoot -Parent
-$port = '8080'
-$portFile = Join-Path $Root 'config\port.txt'
-if (Test-Path -LiteralPath $portFile) {
-    $t = (Get-Content -LiteralPath $portFile -Raw).Trim()
-    if ($t -match '^\d+$') { $port = $t }
-}
+$port = '8090'
 
 Write-Host ''
 Write-Host '=========== NETWORK INFO ===========' -ForegroundColor Cyan
