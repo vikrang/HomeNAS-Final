@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.3.1"
+VERSION = "3.4.0"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -3290,6 +3290,94 @@ def autostart_set(enabled):
     return autostart_status()
 
 
+# ---------------------------------------------------------------- cameras
+CAMERAS_FILE = DATA / "cameras.json"
+CAMERA_DEFAULTS = {
+    "snapshot_path": "/cgi-bin/snapshot.cgi",
+    "mjpeg_path": "/cgi-bin/mjpg/video.cgi",
+}
+
+
+def camera_norm(raw, idx=0):
+    if not isinstance(raw, dict):
+        return None
+    host = str(raw.get("host") or "").strip()
+    if not host:
+        return None
+    try:
+        port = int(raw.get("port") or 80)
+    except (TypeError, ValueError):
+        port = 80
+    try:
+        channel = max(1, int(raw.get("channel") or 1))
+    except (TypeError, ValueError):
+        channel = 1
+    subtype = 1 if str(raw.get("subtype") or "1") == "1" else 0
+    name = str(raw.get("name") or "").strip() or "Camera %d" % (idx + 1)
+    return {
+        "id": str(raw.get("id") or "").strip() or "cam%d" % (idx + 1),
+        "name": name,
+        "host": host,
+        "port": max(1, min(65535, port)),
+        "user": str(raw.get("user") or ""),
+        "password": str(raw.get("password") or ""),
+        "channel": channel,
+        "subtype": subtype,
+        "snapshot_path": str(raw.get("snapshot_path") or CAMERA_DEFAULTS["snapshot_path"]),
+        "mjpeg_path": str(raw.get("mjpeg_path") or CAMERA_DEFAULTS["mjpeg_path"]),
+    }
+
+
+def cameras_load():
+    try:
+        raw = json.loads(CAMERAS_FILE.read_text("utf-8"))
+    except Exception:
+        return []
+    items = raw.get("cameras") if isinstance(raw, dict) else raw
+    out = []
+    for idx, item in enumerate(items if isinstance(items, list) else []):
+        cam = camera_norm(item, idx)
+        if cam:
+            out.append(cam)
+    return out
+
+
+def cameras_save(cams):
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = CAMERAS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"cameras": cams}, indent=2), "utf-8")
+    os.replace(tmp, CAMERAS_FILE)
+
+
+def camera_public(cam):
+    pub = {k: v for k, v in cam.items() if k != "password"}
+    pub["has_password"] = bool(cam.get("password"))
+    return pub
+
+
+def camera_opener(cam):
+    base = "http://%s:%d/" % (cam["host"], cam["port"])
+    mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+    if cam.get("user") or cam.get("password"):
+        mgr.add_password(None, base, cam.get("user", ""), cam.get("password", ""))
+    return urllib.request.build_opener(
+        urllib.request.HTTPDigestAuthHandler(mgr),
+        urllib.request.HTTPBasicAuthHandler(mgr))
+
+
+def camera_fetch(cam, kind, timeout=15):
+    path = cam["snapshot_path"] if kind == "snapshot" else cam["mjpeg_path"]
+    if kind == "snapshot":
+        query = "channel=%d" % cam["channel"]
+    else:
+        query = "channel=%d&subtype=%d" % (cam["channel"], cam["subtype"])
+    sep = "&" if "?" in path else "?"
+    req = urllib.request.Request("http://%s:%d%s%s%s"
+                                 % (cam["host"], cam["port"], path, sep, query))
+    req.add_header("User-Agent", "HomeNAS/%s" % VERSION)
+    return camera_opener(cam).open(req, timeout=timeout)
+
+
 # ---------------------------------------------------------------- windows tools
 
 TOOLS = {
@@ -3636,6 +3724,67 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json({"ok": False, "error": "peer text: %s" % e}, 502)
 
+    def _camera_by_id(self):
+        cam_id = (self._query().get("id") or [""])[0]
+        for cam in cameras_load():
+            if cam["id"] == cam_id:
+                return cam
+        return None
+
+    def _camera_snapshot(self):
+        cam = self._camera_by_id()
+        if not cam:
+            self._json({"ok": False, "error": "camera not found"}, 404)
+            return
+        try:
+            upstream = camera_fetch(cam, "snapshot")
+            try:
+                data = upstream.read(4194304)
+                ctype = upstream.headers.get("Content-Type") or "image/jpeg"
+            finally:
+                upstream.close()
+            self._send(200, data, ctype)
+        except Exception as e:
+            log("camera snapshot %s failed: %r" % (cam["id"], e))
+            self._json({"ok": False, "error": "camera unreachable: %s" % e}, 502)
+
+    def _camera_stream(self):
+        cam = self._camera_by_id()
+        if not cam:
+            self._json({"ok": False, "error": "camera not found"}, 404)
+            return
+        try:
+            upstream = camera_fetch(cam, "mjpeg", timeout=20)
+        except Exception as e:
+            log("camera stream %s failed: %r" % (cam["id"], e))
+            self._json({"ok": False, "error": "camera unreachable: %s" % e}, 502)
+            return
+        try:
+            ctype = upstream.headers.get("Content-Type") \
+                or "multipart/x-mixed-replace; boundary=myboundary"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            while True:
+                chunk = upstream.read(16384)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as e:
+            log("camera stream %s ended: %r" % (cam["id"], e))
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
     def do_HEAD(self):
         path = self.path.split("?")[0]
         if path == "/dlna/media":
@@ -3822,6 +3971,13 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/printers":
                 self._json(discover_printers(
                     force=(self._query().get("force") or ["0"])[0] == "1"))
+            elif path == "/api/cameras":
+                cams = cameras_load()
+                self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
+            elif path == "/api/cameras/snapshot":
+                self._camera_snapshot()
+            elif path == "/api/cameras/stream":
+                self._camera_stream()
             elif path == "/api/phone":
                 self._json(phone_devices())
             elif path == "/api/sysinfo":
@@ -4055,6 +4211,28 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = dlna_set(enabled=data.get("enabled"), name=data.get("name"))
                 _lan_cache["ts"] = 0
                 self._json({"ok": True, **dlna_status(), "saved": cfg})
+            elif path == "/api/cameras/save":
+                raw = data.get("camera") if isinstance(data.get("camera"), dict) else data
+                cam_id = str(raw.get("id") or "").strip()
+                cams = cameras_load()
+                if cam_id:
+                    old = next((c for c in cams if c["id"] == cam_id), None)
+                    if old and not str(raw.get("password") or ""):
+                        raw = dict(raw, password=old.get("password", ""))
+                else:
+                    cam_id = "cam" + uuid.uuid4().hex[:8]
+                cam = camera_norm(dict(raw, id=cam_id), len(cams))
+                if not cam:
+                    self._json({"ok": False, "error": "camera address required"}, 400)
+                else:
+                    cams = [c for c in cams if c["id"] != cam_id] + [cam]
+                    cameras_save(cams)
+                    self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
+            elif path == "/api/cameras/delete":
+                cam_id = str(data.get("id") or "")
+                cams = [c for c in cameras_load() if c["id"] != cam_id]
+                cameras_save(cams)
+                self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
             elif path == "/api/autostart":
                 self._json(autostart_set(bool(data.get("enabled"))))
             elif path == "/api/printer/test":

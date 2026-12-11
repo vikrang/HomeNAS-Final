@@ -55,6 +55,7 @@
     <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.5 18.5a4 4 0 0 1-.6-8 5.5 5.5 0 0 1 10.6 1.2 3.4 3.4 0 0 1-.9 6.8z"/></symbol>
     <symbol id="i-printer" viewBox="0 0 24 24"><path d="M7 9V4.5h10V9"/><rect x="4" y="9" width="16" height="7" rx="2"/><path d="M7 14h10v6H7z"/><path d="M17 11.5h.01"/></symbol>
     <symbol id="i-tv" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="11" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><rect x="3" y="6.5" width="12.5" height="11" rx="2.2"/><path d="m15.5 10.5 5-2.5v8l-5-2.5"/><circle cx="9.2" cy="12" r="2.2"/></symbol>
     <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.5 6.5a4.5 4.5 0 0 0-6 6L4 17l3 3 4.5-4.5a4.5 4.5 0 0 0 6-6L14 13l-3-3z"/></symbol>
     <symbol id="i-install" viewBox="0 0 24 24"><path d="M12 3v10M8 9.5l4 4 4-4"/><path d="M4 16.5v2A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5v-2"/></symbol>
     <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M4 16v2.5A1.5 1.5 0 0 0 5.5 20H8M16 20h2.5a1.5 1.5 0 0 0 1.5-1.5V16"/><path d="M4 12h16"/></symbol>
@@ -76,6 +77,7 @@
     <button class="tab" data-view="media"><svg class="i"><use href="#i-image"/></svg><span>Media</span></button>
     <button class="tab" data-view="drives"><svg class="i"><use href="#i-hdd"/></svg><span>Drives</span></button>
     <button class="tab" data-view="devices"><svg class="i"><use href="#i-power"/></svg><span>Devices</span></button>
+    <button class="tab" data-view="cameras"><svg class="i"><use href="#i-camera"/></svg><span>Cameras</span></button>
     <button class="tab" data-view="printers"><svg class="i"><use href="#i-printer"/></svg><span>Printers</span></button>
     <button class="tab" data-view="tools"><svg class="i"><use href="#i-wrench"/></svg><span>Tools</span></button>
     <button class="tab" data-view="install"><svg class="i"><use href="#i-install"/></svg><span>Install</span></button>
@@ -508,6 +510,45 @@
         </div>
       </article>
 
+    </section>
+
+    <!-- ============================== CAMERAS -->
+    <section class="view" id="view-cameras">
+      <div class="view-head">
+        <div>
+          <h2 class="view-title">Cameras &amp; CCTV</h2>
+          <p class="fine">Watch the IP cameras on your LAN. This hub signs in to each camera and relays its MJPEG stream, so the footage plays in any browser — no VLC, no cloud, nothing leaves the house.</p>
+        </div>
+        <div class="head-tools">
+          <button class="btn small" id="cameraAddBtn"><svg class="i"><use href="#i-plus"/></svg> Add camera</button>
+        </div>
+      </div>
+      <div id="cameraCards" class="camera-cards"></div>
+      <article class="card" id="cameraFormCard" hidden>
+        <div class="card-head">
+          <h2><svg class="i"><use href="#i-camera"/></svg> Camera details</h2>
+          <button class="icon-btn small" id="cameraFormClose" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
+        </div>
+        <p class="fine">Works with Dahua, Hikvision-style cameras that expose a JPEG snapshot and an MJPEG stream over HTTP. For 192.168.1.6 use sub stream (channel 1, subtype 1).</p>
+        <form id="cameraForm" class="camera-form">
+          <input type="hidden" id="camId" value="">
+          <label>Name<input class="input" id="camName" value="Camera" required></label>
+          <label>Address<input class="input" id="camHost" placeholder="192.168.1.6" required></label>
+          <label>Port<input class="input" id="camPort" type="number" value="80"></label>
+          <label>User<input class="input" id="camUser" autocomplete="username" placeholder="admin"></label>
+          <label>Password<input class="input" id="camPass" type="password" autocomplete="current-password" placeholder="camera password"></label>
+          <label>Channel<input class="input" id="camChannel" type="number" value="1" min="1"></label>
+          <label>Stream<select class="input" id="camSubtype">
+            <option value="1" selected>Sub — smooth MJPEG (recommended)</option>
+            <option value="0">Main — only if camera encodes MJPEG</option>
+          </select></label>
+          <div class="mini-actions">
+            <button class="btn btn-primary small" type="submit">Save camera</button>
+            <button class="btn small" type="button" id="cameraCancelBtn">Cancel</button>
+            <span class="fine" id="camFormStatus"></span>
+          </div>
+        </form>
+      </article>
     </section>
 
     <!-- ============================== PRINTERS -->

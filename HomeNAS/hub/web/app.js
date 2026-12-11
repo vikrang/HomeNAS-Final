@@ -27,6 +27,7 @@ const state = {
   sysinfo: null,
   sysinfoBusy: false,
   autostart: null,
+  cameras: null,
   cloudProviders: null,
   cloudLoading: false,
   pair: null,
@@ -496,7 +497,7 @@ function fmtUptime(sec) {
 }
 
 /* ---------------------------------------------------------------- views */
-const VIEWS = ["home", "files", "twin", "media", "drives", "devices", "printers", "tools", "install"];
+const VIEWS = ["home", "files", "twin", "media", "drives", "devices", "cameras", "printers", "tools", "install"];
 function setView(name, push = true) {
   if (!VIEWS.includes(name)) name = "home";
   state.view = name;
@@ -537,6 +538,10 @@ function setView(name, push = true) {
     renderLan();
     const stale = !state.lan || (Date.now() / 1000 - (state.lan.scanned || 0) > 60);
     if (stale && !state.lanBusy) scanLan();
+  }
+  if (name === "cameras") {
+    renderCameras();
+    if (!state.cameras) loadCameras();
   }
   if (name === "printers") {
     if (state.status) $("#printerHost").textContent = state.status.host || "this PC";
@@ -3113,6 +3118,77 @@ async function forgetPair(id) {
   } catch (e) { toast(e.message, true); }
 }
 
+/* ---------------------------------------------------------------- cameras */
+function findCam(id) {
+  return (state.cameras || []).find(c => c.id === id);
+}
+function camStreamUrl(c) {
+  return "/api/cameras/stream?id=" + enc(c.id) + "&t=" + Date.now();
+}
+function camSnapshotUrl(c) {
+  return "/api/cameras/snapshot?id=" + enc(c.id) + "&t=" + Date.now();
+}
+
+async function loadCameras() {
+  try {
+    const r = await api("/api/cameras");
+    state.cameras = r.cameras || [];
+    renderCameras();
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderCameras() {
+  const box = $("#cameraCards");
+  if (!box) return;
+  const cams = state.cameras || [];
+  if (!cams.length) {
+    box.innerHTML = `<article class="card">
+      <p class="fine">No cameras yet. Press <b>Add camera</b> and enter the address of an IP camera on your LAN.
+      HomeNAS signs in, relays the MJPEG substream and shows it here — no plugin, no cloud.</p>
+    </article>`;
+    return;
+  }
+  box.innerHTML = cams.map(c => `
+    <article class="cam-card" data-cam="${esc(c.id)}">
+      <div class="cam-head">
+        <span class="cam-name">${svg("camera")}<b>${esc(c.name)}</b></span>
+        <span class="fine">${esc(c.host)}${c.port && c.port !== 80 ? ":" + c.port : ""} · ch ${c.channel}</span>
+      </div>
+      <div class="cam-view">
+        <img class="cam-live" alt="${esc(c.name)} live view" src="${camStreamUrl(c)}">
+        <span class="cam-offline">Camera offline — check address, login or stream setting</span>
+      </div>
+      <div class="cam-actions">
+        <button class="btn small" data-cam-live="${esc(c.id)}" title="Restart the live stream">${svg("play")} Live</button>
+        <button class="btn small" data-cam-snap="${esc(c.id)}" title="Grab one still frame">${svg("camera")} Snapshot</button>
+        <button class="btn small" data-cam-full="${esc(c.id)}" title="Full screen">${svg("scan")} Full screen</button>
+        <button class="btn small" data-cam-edit="${esc(c.id)}">${svg("pencil")} Edit</button>
+        <button class="btn small btn-danger" data-cam-del="${esc(c.id)}">${svg("trash")} Remove</button>
+      </div>
+    </article>`).join("");
+  $$("#cameraCards img.cam-live").forEach(img => {
+    const view = img.closest(".cam-view");
+    img.addEventListener("error", () => view.classList.add("is-offline"));
+    img.addEventListener("load", () => view.classList.remove("is-offline"));
+  });
+}
+
+function openCameraForm(c) {
+  const card = $("#cameraFormCard");
+  card.hidden = false;
+  $("#camId").value = c ? c.id : "";
+  $("#camName").value = c ? c.name : "Camera";
+  $("#camHost").value = c ? c.host : "";
+  $("#camPort").value = c ? c.port : 80;
+  $("#camUser").value = c ? c.user : "";
+  $("#camPass").value = "";
+  $("#camPass").placeholder = c && c.has_password ? "stored — leave blank to keep" : "camera password";
+  $("#camChannel").value = c ? c.channel : 1;
+  $("#camSubtype").value = c ? String(c.subtype) : "1";
+  $("#camFormStatus").textContent = "";
+  card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
 /* ---------------------------------------------------------------- events */
 function bindEvents() {
   $("#tabs").addEventListener("click", e => {
@@ -3120,6 +3196,67 @@ function bindEvents() {
     if (t) setView(t.dataset.view);
   });
   $$("[data-go]").forEach(b => b.addEventListener("click", () => setView(b.dataset.go)));
+
+  $("#cameraAddBtn").addEventListener("click", () => openCameraForm(null));
+  $("#cameraFormClose").addEventListener("click", () => { $("#cameraFormCard").hidden = true; });
+  $("#cameraCancelBtn").addEventListener("click", () => { $("#cameraFormCard").hidden = true; });
+  $("#cameraForm").addEventListener("submit", async e => {
+    e.preventDefault();
+    try {
+      const r = await api("/api/cameras/save", {
+        camera: {
+          id: $("#camId").value || "",
+          name: $("#camName").value.trim() || "Camera",
+          host: $("#camHost").value.trim(),
+          port: Number($("#camPort").value) || 80,
+          user: $("#camUser").value.trim(),
+          password: $("#camPass").value,
+          channel: Number($("#camChannel").value) || 1,
+          subtype: Number($("#camSubtype").value),
+        },
+      });
+      state.cameras = r.cameras || [];
+      $("#cameraFormCard").hidden = true;
+      $("#cameraCards").innerHTML = "";
+      renderCameras();
+      toast("Camera saved");
+    } catch (err) { $("#camFormStatus").textContent = err.message; }
+  });
+  $("#cameraCards").addEventListener("click", async e => {
+    const live = e.target.closest("[data-cam-live]");
+    if (live) {
+      const c = findCam(live.dataset.camLive);
+      const img = live.closest(".cam-card").querySelector("img");
+      if (c && img) img.src = camStreamUrl(c);
+      return;
+    }
+    const snap = e.target.closest("[data-cam-snap]");
+    if (snap) {
+      const c = findCam(snap.dataset.camSnap);
+      const img = snap.closest(".cam-card").querySelector("img");
+      if (c && img) img.src = camSnapshotUrl(c);
+      return;
+    }
+    const full = e.target.closest("[data-cam-full]");
+    if (full) {
+      const img = full.closest(".cam-card").querySelector("img");
+      if (img && img.requestFullscreen) img.requestFullscreen();
+      return;
+    }
+    const edit = e.target.closest("[data-cam-edit]");
+    if (edit) { openCameraForm(findCam(edit.dataset.camEdit)); return; }
+    const del = e.target.closest("[data-cam-del]");
+    if (del) {
+      const c = findCam(del.dataset.camDel);
+      if (!c || !confirm("Remove camera " + c.name + "?")) return;
+      try {
+        const r = await api("/api/cameras/delete", { id: c.id });
+        state.cameras = r.cameras || [];
+        renderCameras();
+        toast("Camera removed");
+      } catch (err) { toast(err.message, true); }
+    }
+  });
 
   $("#themeBtn").addEventListener("click", () => {
     applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
