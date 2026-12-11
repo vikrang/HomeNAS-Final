@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.3"
+VERSION = "3.3.1"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -767,8 +767,6 @@ def fs_list(path):
     with os.scandir(real) as it:
         for de in it:
             try:
-                if de.is_dir() and de.name in JUNK_DIRS:
-                    continue
                 entries.append(fs_entry(de.path))
             except OSError:
                 continue
