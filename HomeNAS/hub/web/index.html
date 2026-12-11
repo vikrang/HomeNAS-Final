@@ -517,7 +517,7 @@
       <div class="view-head">
         <div>
           <h2 class="view-title">Cameras &amp; CCTV</h2>
-          <p class="fine">Watch the IP cameras on your LAN. This hub signs in to each camera and relays its MJPEG stream, so the footage plays in any browser — no VLC, no cloud, nothing leaves the house.</p>
+          <p class="fine">Watch the IP cameras on your LAN. This hub signs in to each camera, pulls a fresh JPEG snapshot about every second and shows it here — no VLC, no plugin, no cloud. If a camera serves a real MJPEG stream, the MJPEG button plays it live.</p>
         </div>
         <div class="head-tools">
           <button class="btn small" id="cameraAddBtn"><svg class="i"><use href="#i-plus"/></svg> Add camera</button>
@@ -529,7 +529,7 @@
           <h2><svg class="i"><use href="#i-camera"/></svg> Camera details</h2>
           <button class="icon-btn small" id="cameraFormClose" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
         </div>
-        <p class="fine">Works with Dahua, Hikvision-style cameras that expose a JPEG snapshot and an MJPEG stream over HTTP. For 192.168.1.6 use sub stream (channel 1, subtype 1).</p>
+        <p class="fine">Works with Dahua, Hikvision-style cameras that expose a JPEG snapshot and an MJPEG stream over HTTP. For 192.168.1.6 use channel 1 and sub stream (subtype 1 — snapshots work even when the stream is H.265).</p>
         <form id="cameraForm" class="camera-form">
           <input type="hidden" id="camId" value="">
           <label>Name<input class="input" id="camName" value="Camera" required></label>

@@ -3292,6 +3292,7 @@ def autostart_set(enabled):
 
 # ---------------------------------------------------------------- cameras
 CAMERAS_FILE = DATA / "cameras.json"
+_CAM_SNAPSHOT = {}
 CAMERA_DEFAULTS = {
     "snapshot_path": "/cgi-bin/snapshot.cgi",
     "mjpeg_path": "/cgi-bin/mjpg/video.cgi",
@@ -3376,6 +3377,30 @@ def camera_fetch(cam, kind, timeout=15):
                                  % (cam["host"], cam["port"], path, sep, query))
     req.add_header("User-Agent", "HomeNAS/%s" % VERSION)
     return camera_opener(cam).open(req, timeout=timeout)
+
+
+def camera_snapshot(cam, max_age=0.6):
+    """Latest JPEG for a camera; cached briefly so several viewers share one fetch."""
+    now = time.time()
+    hit = _CAM_SNAPSHOT.get(cam["id"])
+    if hit and now - hit[0] < max_age:
+        return hit[1], hit[2]
+    err = None
+    for attempt in range(2):
+        try:
+            upstream = camera_fetch(cam, "snapshot")
+            try:
+                data = upstream.read(4194304)
+                ctype = upstream.headers.get("Content-Type") or "image/jpeg"
+            finally:
+                upstream.close()
+            _CAM_SNAPSHOT[cam["id"]] = (now, data, ctype)
+            return data, ctype
+        except Exception as e:
+            err = e
+            if attempt == 0:
+                time.sleep(0.15)
+    raise err
 
 
 # ---------------------------------------------------------------- windows tools
@@ -3737,12 +3762,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "camera not found"}, 404)
             return
         try:
-            upstream = camera_fetch(cam, "snapshot")
-            try:
-                data = upstream.read(4194304)
-                ctype = upstream.headers.get("Content-Type") or "image/jpeg"
-            finally:
-                upstream.close()
+            data, ctype = camera_snapshot(cam)
             self._send(200, data, ctype)
         except Exception as e:
             log("camera snapshot %s failed: %r" % (cam["id"], e))

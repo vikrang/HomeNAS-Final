@@ -28,6 +28,7 @@ const state = {
   sysinfoBusy: false,
   autostart: null,
   cameras: null,
+  camTimers: [],
   cloudProviders: null,
   cloudLoading: false,
   pair: null,
@@ -3137,14 +3138,39 @@ async function loadCameras() {
   } catch (e) { toast(e.message, true); }
 }
 
+function stopCamTimers() {
+  (state.camTimers || []).forEach(t => clearTimeout(t));
+  state.camTimers = [];
+}
+
+function startCamLoop(cam, img) {
+  const step = () => {
+    if (!img.isConnected) return;
+    if (state.view !== "cameras" || document.hidden) {
+      state.camTimers.push(setTimeout(step, 1000));
+      return;
+    }
+    if (img.dataset.mode !== "snap") {
+      state.camTimers.push(setTimeout(step, 400));
+      return;
+    }
+    img.src = camSnapshotUrl(cam);
+    /* the next frame is scheduled by the load / error handlers below */
+  };
+  img.addEventListener("load", () => state.camTimers.push(setTimeout(step, 200)));
+  img.addEventListener("error", () => state.camTimers.push(setTimeout(step, 1200)));
+  step();
+}
+
 function renderCameras() {
   const box = $("#cameraCards");
   if (!box) return;
+  stopCamTimers();
   const cams = state.cameras || [];
   if (!cams.length) {
     box.innerHTML = `<article class="card">
       <p class="fine">No cameras yet. Press <b>Add camera</b> and enter the address of an IP camera on your LAN.
-      HomeNAS signs in, relays the MJPEG substream and shows it here — no plugin, no cloud.</p>
+      HomeNAS signs in, pulls a JPEG snapshot about once a second and shows the view here — no plugin, no cloud.</p>
     </article>`;
     return;
   }
@@ -3155,12 +3181,13 @@ function renderCameras() {
         <span class="fine">${esc(c.host)}${c.port && c.port !== 80 ? ":" + c.port : ""} · ch ${c.channel}</span>
       </div>
       <div class="cam-view">
-        <img class="cam-live" alt="${esc(c.name)} live view" src="${camStreamUrl(c)}">
-        <span class="cam-offline">Camera offline — check address, login or stream setting</span>
+        <img class="cam-live" data-mode="snap" alt="${esc(c.name)} live view" src="${camSnapshotUrl(c)}">
+        <span class="cam-offline">Camera offline — check the address and login</span>
       </div>
       <div class="cam-actions">
-        <button class="btn small" data-cam-live="${esc(c.id)}" title="Restart the live stream">${svg("play")} Live</button>
-        <button class="btn small" data-cam-snap="${esc(c.id)}" title="Grab one still frame">${svg("camera")} Snapshot</button>
+        <button class="btn small" data-cam-live="${esc(c.id)}" title="Resume the auto-refreshing view">${svg("play")} Live</button>
+        <button class="btn small" data-cam-mjpeg="${esc(c.id)}" title="Try the camera's MJPEG stream — only works if the camera encodes MJPEG">${svg("video")} MJPEG</button>
+        <button class="btn small" data-cam-snap="${esc(c.id)}" title="Freeze one still frame">${svg("camera")} Snapshot</button>
         <button class="btn small" data-cam-full="${esc(c.id)}" title="Full screen">${svg("scan")} Full screen</button>
         <button class="btn small" data-cam-edit="${esc(c.id)}">${svg("pencil")} Edit</button>
         <button class="btn small btn-danger" data-cam-del="${esc(c.id)}">${svg("trash")} Remove</button>
@@ -3168,8 +3195,20 @@ function renderCameras() {
     </article>`).join("");
   $$("#cameraCards img.cam-live").forEach(img => {
     const view = img.closest(".cam-view");
-    img.addEventListener("error", () => view.classList.add("is-offline"));
-    img.addEventListener("load", () => view.classList.remove("is-offline"));
+    img.addEventListener("error", () => {
+      img._errs = (img._errs || 0) + 1;
+      if (img.dataset.mode === "mjpeg") img.dataset.mode = "snap";
+      if (img._errs >= 3) view.classList.add("is-offline");
+    });
+    img.addEventListener("load", () => {
+      img._errs = 0;
+      view.classList.remove("is-offline");
+    });
+  });
+  cams.forEach(c => {
+    const card = document.querySelector(`.cam-card[data-cam="${c.id}"]`);
+    const img = card && card.querySelector("img.cam-live");
+    if (img) startCamLoop(c, img);
   });
 }
 
@@ -3227,14 +3266,21 @@ function bindEvents() {
     if (live) {
       const c = findCam(live.dataset.camLive);
       const img = live.closest(".cam-card").querySelector("img");
-      if (c && img) img.src = camStreamUrl(c);
+      if (c && img) { img.dataset.mode = "snap"; img.src = camSnapshotUrl(c); }
+      return;
+    }
+    const mjpeg = e.target.closest("[data-cam-mjpeg]");
+    if (mjpeg) {
+      const c = findCam(mjpeg.dataset.camMjpeg);
+      const img = mjpeg.closest(".cam-card").querySelector("img");
+      if (c && img) { img.dataset.mode = "mjpeg"; img.src = camStreamUrl(c); }
       return;
     }
     const snap = e.target.closest("[data-cam-snap]");
     if (snap) {
       const c = findCam(snap.dataset.camSnap);
       const img = snap.closest(".cam-card").querySelector("img");
-      if (c && img) img.src = camSnapshotUrl(c);
+      if (c && img) { img.dataset.mode = "pause"; img.src = camSnapshotUrl(c); }
       return;
     }
     const full = e.target.closest("[data-cam-full]");

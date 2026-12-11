@@ -1,4 +1,4 @@
 {
  "version": "3.4.0",
- "notes": "New Cameras tab: watch IP cameras on your LAN straight from the HomeNAS dashboard. Add a camera (Dahua/Hikvision-style HTTP snapshot + MJPEG), the hub signs in with HTTP Digest and relays the substream to any browser — no VLC, plugin or cloud. Includes live view, one-click snapshot, full screen, edit and remove, with credentials stored locally in data/cameras.json. Everything else is unchanged from 3.3.1."
+ "notes": "New Cameras tab: watch IP cameras on your LAN straight from the HomeNAS dashboard. Add a camera (Dahua/Hikvision-style HTTP snapshot), the hub signs in with HTTP Digest and refreshes a JPEG view about every second, with one-click snapshot, full screen, edit and remove. A separate MJPEG button plays cameras that serve a true MJPEG stream. Credentials stay local in data/cameras.json. Everything else is unchanged from 3.3.1."
 }
