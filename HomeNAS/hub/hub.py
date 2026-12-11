@@ -10,7 +10,9 @@ Stdlib only. Runs on Windows and Linux.
 """
 
 import argparse
+import base64
 import ctypes
+import datetime
 import glob
 import hashlib
 import http.client
@@ -40,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.4.2"
+VERSION = "3.4.3"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -3587,6 +3589,463 @@ def camera_hd(cam, wait=9.0):
     raise RuntimeError("camera stream did not deliver a frame in time")
 
 
+# ------------------------------------------------------- camera playback (DVR)
+# DVRs keep their recordings as hour-long .dav files. The list comes from
+# mediaFileFind.cgi; the video itself is only reachable through the DVR's own
+# RTSP-over-WebSocket tunnel (ws://host/rtspoverwebsocket), which streams the
+# DAV file in chunks. The hub relays those chunks into ffmpeg and transcodes
+# them into a fragmented MP4 the browser can play.
+CAM_PLAY_DIR = DATA / "camplay"
+CAM_REC_CACHE = {}
+CAM_REC_LOCK = threading.Lock()
+_CAM_PLAY = {}
+_CAM_PLAY_LOCK = threading.Lock()
+
+
+def _dvr_text(cam, path, limit=1048576, timeout=15):
+    up = camera_http(cam, path, timeout=timeout)
+    try:
+        return up.read(limit).decode("utf-8", "replace")
+    finally:
+        up.close()
+
+
+def camera_records(cam, day, ttl=30):
+    """Recorded files for one day (Main stream only), cached for a moment."""
+    now = time.time()
+    key = (cam["id"], day)
+    with CAM_REC_LOCK:
+        hit = CAM_REC_CACHE.get(key)
+        if hit and now - hit["ts"] < ttl:
+            return hit["files"], hit["error"]
+    files, error = [], ""
+    obj = ""
+    try:
+        text = _dvr_text(cam, "/cgi-bin/mediaFileFind.cgi?action=factory.create", 4096)
+        m = re.search(r"result=(\d+)", text)
+        if not m:
+            raise RuntimeError("DVR did not open a recording list")
+        obj = m.group(1)
+        q = urllib.parse.urlencode({
+            "action": "findFile", "object": obj,
+            "condition.Channel": cam["channel"],
+            "condition.StartTime": day + " 00:00:00",
+            "condition.EndTime": day + " 23:59:59",
+        })
+        text = _dvr_text(cam, "/cgi-bin/mediaFileFind.cgi?" + q, 4096)
+        if "OK" not in text:
+            raise RuntimeError("DVR refused the recording query")
+        items = {}
+        for _ in range(40):
+            q = urllib.parse.urlencode({"action": "findNextFile", "object": obj,
+                                        "count": 100})
+            text = _dvr_text(cam, "/cgi-bin/mediaFileFind.cgi?" + q, 1048576)
+            m = re.search(r"found=(\d+)", text)
+            if not m or int(m.group(1)) == 0:
+                break
+            for line in text.splitlines():
+                mm = re.match(r"items\[(\d+)\]\.(\w+)=(.*)", line)
+                if mm:
+                    items.setdefault(int(mm.group(1)), {})[mm.group(2)] = mm.group(3).strip()
+        for idx in sorted(items):
+            it = items[idx]
+            if (it.get("VideoStream") or "Main") != "Main" or it.get("Type") != "dav":
+                continue
+            if not it.get("FilePath") or not it.get("StartTime") or not it.get("EndTime"):
+                continue
+            try:
+                size = int(it.get("Length") or 0)
+            except ValueError:
+                size = 0
+            files.append({"start": it["StartTime"], "end": it["EndTime"],
+                          "bytes": size, "file": it["FilePath"]})
+        files.sort(key=lambda f: f["start"])
+    except Exception as e:
+        error = str(e) or e.__class__.__name__
+    finally:
+        if obj:
+            try:
+                _dvr_text(cam, "/cgi-bin/mediaFileFind.cgi?action=close&object=" + obj, 4096, 6)
+            except Exception:
+                pass
+    with CAM_REC_LOCK:
+        CAM_REC_CACHE[key] = {"ts": now, "files": files, "error": error}
+    return files, error
+
+
+def camera_playback_target(cam, start_str):
+    """Map a start time to its recording file + offset inside that file."""
+    try:
+        start_dt = datetime.datetime.strptime(str(start_str or "").strip()[:19],
+                                              "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        raise ValueError("start time must look like 2026-12-11 21:40:00")
+    now = datetime.datetime.now()
+    if start_dt > now:
+        start_dt = now
+    day = start_dt.strftime("%Y-%m-%d")
+    files, err = camera_records(cam, day)
+    if not files:
+        raise RuntimeError(err or "no recordings on %s" % day)
+
+    def parse(t):
+        return datetime.datetime.strptime(t.strip()[:19], "%Y-%m-%d %H:%M:%S")
+
+    best = None
+    for f in files:
+        try:
+            fs, fe = parse(f["start"]), parse(f["end"])
+        except ValueError:
+            continue
+        if fs <= start_dt < fe:
+            best = (f, fs, fe)
+            break
+        if fe <= start_dt and (best is None or fe > best[2]):
+            best = (f, fs, fe)
+    if best is None:
+        later = []
+        for f in files:
+            try:
+                if parse(f["start"]) > start_dt:
+                    later.append(f)
+            except ValueError:
+                pass
+        if not later:
+            raise RuntimeError("no recording covers that time")
+        f = min(later, key=lambda x: x["start"])
+        fs, fe = parse(f["start"]), parse(f["end"])
+        best = (f, fs, fe)
+        start_dt = fs
+    f, fs, fe = best
+    offset = max(0, int((start_dt - fs).total_seconds()))
+    remain = max(5, int((fe - start_dt).total_seconds()))
+    return f, offset, remain
+
+
+class DahuaPlaybackStream(object):
+    """Client for the DVR's RTSP-over-WebSocket playback tunnel."""
+
+    def __init__(self, cam, filepath):
+        self.host = cam["host"]
+        self.port = int(cam.get("port") or 80)
+        self.user = str(cam.get("user") or "")
+        self.password = str(cam.get("password") or "")
+        # The DVR expects the extra slash: rtsp://host:80//mnt/dvr/...
+        self.rtsp_url = "rtsp://%s:%d//%s" % (self.host, self.port,
+                                             str(filepath or "").lstrip("/"))
+        self.sock = None
+        self.ws_buf = bytearray()
+        self.rbuf = bytearray()
+        self.pending = []
+        self.cseq = 0
+        self.auth = ""
+        self.method = "OPTIONS"
+        self.session = ""
+
+    # -- websocket plumbing ------------------------------------------------
+    def _ws_send(self, data, opcode=2):
+        mask = secrets.token_bytes(4)
+        n = len(data)
+        frame = bytearray([0x80 | opcode])
+        if n < 126:
+            frame.append(0x80 | n)
+        elif n < 65536:
+            frame.append(0x80 | 126)
+            frame += struct.pack(">H", n)
+        else:
+            frame.append(0x80 | 127)
+            frame += struct.pack(">Q", n)
+        frame += mask
+        frame += bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        self.sock.sendall(frame)
+
+    def _ws_recv(self):
+        while True:
+            b = self.ws_buf
+            if len(b) >= 2:
+                opcode = b[0] & 0x0F
+                ln = b[1] & 0x7F
+                off = 2
+                if ln == 126:
+                    if len(b) < 4:
+                        off = None
+                    else:
+                        ln = struct.unpack(">H", bytes(b[2:4]))[0]
+                        off = 4
+                elif ln == 127:
+                    if len(b) < 10:
+                        off = None
+                    else:
+                        ln = struct.unpack(">Q", bytes(b[2:10]))[0]
+                        off = 10
+                if off is not None and len(b) >= off + ln:
+                    payload = bytes(b[off:off + ln])
+                    del b[:off + ln]
+                    if opcode == 0x9:
+                        self._ws_send(payload, 0xA)
+                        continue
+                    if opcode == 0x8:
+                        raise RuntimeError("DVR closed the playback stream")
+                    if opcode in (0x0, 0x1, 0x2):
+                        return payload
+                    continue
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("DVR closed the playback stream")
+            self.ws_buf += chunk
+
+    def _parse(self, data):
+        """Split the tunnel payload into RTSP messages and DAV chunks."""
+        self.rbuf += data
+        out = []
+        while self.rbuf:
+            if self.rbuf[0] == 0x24:  # '$' interleaved frame: ch + 4-byte size
+                if len(self.rbuf) < 6:
+                    break
+                ch = self.rbuf[1]
+                ln = struct.unpack(">I", bytes(self.rbuf[2:6]))[0]
+                if len(self.rbuf) < 6 + ln:
+                    break
+                out.append(("chunk", ch, bytes(self.rbuf[6:6 + ln])))
+                del self.rbuf[:6 + ln]
+                continue
+            idx = self.rbuf.find(b"\r\n\r\n")
+            if idx < 0:
+                if len(self.rbuf) > 8192:
+                    low = bytes(self.rbuf).decode("latin-1")
+                    at = low.find("RTSP/")
+                    if at < 0:
+                        del self.rbuf[:]
+                    else:
+                        del self.rbuf[:at]
+                break
+            head = bytes(self.rbuf[:idx]).decode("latin-1")
+            hdrs = {}
+            for line in head.split("\r\n")[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            try:
+                clen = int(hdrs.get("content-length") or 0)
+            except ValueError:
+                clen = 0
+            need = idx + 4 + clen
+            if len(self.rbuf) < need:
+                break
+            body = bytes(self.rbuf[idx + 4:need]).decode("utf-8", "replace")
+            del self.rbuf[:need]
+            out.append(("rtsp", head.split("\r\n")[0], hdrs, body))
+        return out
+
+    # -- RTSP handshake ----------------------------------------------------
+    def _auth_header(self, challenge):
+        text = challenge.strip()
+        if text.lower().startswith("digest "):
+            text = text[7:]
+        params = {}
+        for part in text.split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                params[k.strip().lower()] = v.strip().strip('"')
+        realm = params.get("realm", "")
+        nonce = params.get("nonce", "")
+        qop = params.get("qop", "")
+        h = lambda s: hashlib.md5(s.encode()).hexdigest()
+        ha1 = h("%s:%s:%s" % (self.user, realm, self.password))
+        ha2 = h("%s:%s" % (self.method, self.rtsp_url))
+        extra = ""
+        if qop:
+            cnonce = secrets.token_hex(8)
+            nc = "00000001"
+            resp = h("%s:%s:%s:%s:%s:%s" % (ha1, nonce, nc, cnonce, "auth", ha2))
+            extra = ', qop="auth", nc=%s, cnonce="%s"' % (nc, cnonce)
+        else:
+            resp = h("%s:%s:%s" % (ha1, nonce, ha2))
+        return ('Authorization: Digest username="%s", realm="%s", nonce="%s", '
+                'uri="%s", response="%s"%s\r\n'
+                % (self.user, realm, nonce, self.rtsp_url, resp, extra))
+
+    def _request(self, method, extra="", suffix=""):
+        self.cseq += 1
+        return ("%s %s%s RTSP/1.0\r\nCSeq: %d\r\n%s%s\r\n"
+                % (method, self.rtsp_url, suffix, self.cseq,
+                   self.auth, extra)).encode()
+
+    def _send(self, method, extra="", suffix=""):
+        self.method = method
+        self._last = (method, extra, suffix)
+        self._ws_send(self._request(method, extra, suffix))
+
+    def open(self, offset):
+        sock = socket.create_connection((self.host, self.port), timeout=10)
+        sock.settimeout(20)
+        key = base64.b64encode(secrets.token_bytes(16)).decode()
+        sock.sendall(("GET /rtspoverwebsocket HTTP/1.1\r\n"
+                      "Host: %s:%d\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: %s\r\n"
+                      "Sec-WebSocket-Version: 13\r\n\r\n"
+                      % (self.host, self.port, key)).encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise RuntimeError("DVR closed the playback socket")
+            head += chunk
+            if len(head) > 65536:
+                sock.close()
+                raise RuntimeError("unexpected answer from the DVR")
+        head, rest = head.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            sock.close()
+            raise RuntimeError("DVR refused playback: %s"
+                               % head.split(b"\r\n")[0].decode("latin-1"))
+        self.sock = sock
+        self.ws_buf = bytearray(rest)
+        self.rbuf = bytearray()
+        self._send("OPTIONS")
+        stage = "options"
+        tries = 0
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            for item in self._parse(self._ws_recv()):
+                if item[0] == "chunk":
+                    if item[1] == 0 and item[2]:
+                        self.pending.append(item[2])
+                    continue
+                status, hdrs = item[1], item[2]
+                if status.startswith("RTSP/1.0 401"):
+                    tries += 1
+                    if tries > 4:
+                        raise RuntimeError("DVR rejected the camera login")
+                    self.auth = self._auth_header(hdrs.get("www-authenticate", ""))
+                    self._send(*self._last)
+                    continue
+                if not status.startswith("RTSP/1.0 200"):
+                    raise RuntimeError("DVR playback error: %s" % status[9:])
+                if stage == "options":
+                    stage = "describe"
+                    self._send("DESCRIBE", "Accept: application/sdp\r\n")
+                elif stage == "describe":
+                    stage = "setup"
+                    self._send("SETUP",
+                               "Transport: DH/AVP/TCP;unicast;interleaved=0-1\r\n",
+                               "/trackID=0")
+                elif stage == "setup":
+                    self.session = (hdrs.get("session") or "").split(";")[0]
+                    stage = "play"
+                    self._send("PLAY", "Session: %s\r\nRange: npt=%d-\r\n"
+                               % (self.session, max(0, int(offset))))
+                else:
+                    return
+        raise RuntimeError("DVR playback did not start in time")
+
+    def chunks(self):
+        for chunk in self.pending:
+            yield chunk
+        self.pending = []
+        while True:
+            for item in self._parse(self._ws_recv()):
+                if item[0] == "chunk":
+                    if item[1] == 0 and item[2]:
+                        yield item[2]
+                    continue
+                head, body = item[1], item[3]
+                if "OffLine" in head or "OffLine" in body:
+                    return
+
+    def close(self):
+        sock, self.sock = self.sock, None
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _cam_play_pump(sess):
+    proc, stream = sess["proc"], sess["stream"]
+    try:
+        for chunk in stream.chunks():
+            if sess["stop"].is_set():
+                break
+            proc.stdin.write(chunk)
+    except (BrokenPipeError, OSError):
+        pass
+    except Exception as e:
+        log("camera playback %s ended: %r" % (sess["cam"], e))
+    finally:
+        stream.close()
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+
+
+def cam_play_stop(cam_id):
+    with _CAM_PLAY_LOCK:
+        sess = _CAM_PLAY.pop(cam_id, None)
+    if not sess:
+        return
+    sess["stop"].set()
+    try:
+        sess["stream"].close()
+    except Exception:
+        pass
+    proc = sess.get("proc")
+    try:
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+    except Exception:
+        pass
+    try:
+        sess["log"].close()
+    except Exception:
+        pass
+
+
+def cam_play_start(cam, start_str, minutes):
+    binary = ffmpeg_binary()
+    if not binary:
+        raise RuntimeError("playback needs ffmpeg in the HomeNAS bin folder")
+    f, offset, remain = camera_playback_target(cam, start_str)
+    try:
+        minutes = int(minutes)
+    except (TypeError, ValueError):
+        minutes = 10
+    dur = max(5, min(max(1, minutes) * 60, remain))
+    cam_play_stop(cam["id"])
+    stream = DahuaPlaybackStream(cam, f["file"])
+    stream.open(offset)
+    CAM_PLAY_DIR.mkdir(parents=True, exist_ok=True)
+    logf = open(CAM_PLAY_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", cam["id"]) + ".log"), "wb")
+    args = [binary, "-hide_banner", "-loglevel", "warning",
+            "-fflags", "+genpts", "-f", "dhav", "-i", "pipe:0",
+            "-t", str(dur), "-c:v", "libx264", "-preset", "ultrafast",
+            "-tune", "zerolatency", "-crf", "24", "-g", "30",
+            "-an", "-f", "mp4",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration", "500000", "pipe:1"]
+    kw = {"creationflags": 0x08000000} if IS_WIN else {}
+    try:
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=logf, close_fds=True, **kw)
+    except Exception:
+        stream.close()
+        logf.close()
+        raise
+    sess = {"cam": cam["id"], "proc": proc, "stream": stream, "log": logf,
+            "stop": threading.Event(), "started": time.time(), "file": f,
+            "offset": offset, "seconds": dur}
+    with _CAM_PLAY_LOCK:
+        _CAM_PLAY[cam["id"]] = sess
+    threading.Thread(target=_cam_play_pump, args=(sess,), daemon=True).start()
+    return sess
+
+
 # ---------------------------------------------------------------- windows tools
 
 TOOLS = {
@@ -4001,6 +4460,64 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _camera_recordings(self):
+        cam = self._camera_by_id()
+        if not cam:
+            self._json({"ok": False, "error": "camera not found"}, 404)
+            return
+        day = (self._query().get("date") or [""])[0].strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+            day = time.strftime("%Y-%m-%d")
+        files, error = camera_records(cam, day)
+        self._json({"ok": not error, "error": error, "date": day,
+                    "files": [{"start": f["start"], "end": f["end"],
+                               "bytes": f["bytes"]} for f in files],
+                    "has_ffmpeg": bool(ffmpeg_binary())})
+
+    def _camera_playback(self):
+        cam = self._camera_by_id()
+        if not cam:
+            self._json({"ok": False, "error": "camera not found"}, 404)
+            return
+        q = self._query()
+        start = (q.get("start") or [""])[0].replace("T", " ").strip()
+        try:
+            minutes = int((q.get("minutes") or ["10"])[0])
+        except ValueError:
+            minutes = 10
+        minutes = max(1, min(180, minutes))
+        try:
+            sess = cam_play_start(cam, start, minutes)
+        except Exception as e:
+            log("camera playback %s failed: %r" % (cam["id"], e))
+            self._json({"ok": False, "error": str(e) or e.__class__.__name__}, 502)
+            return
+        proc = sess["proc"]
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            out = proc.stdout
+            while True:
+                chunk = out.read1(65536)
+                if not chunk:
+                    break
+                self.wfile.write(("%x\r\n" % len(chunk)).encode("ascii")
+                                 + chunk + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as e:
+            log("camera playback %s ended: %r" % (cam["id"], e))
+        finally:
+            cam_play_stop(cam["id"])
+
     def do_HEAD(self):
         path = self.path.split("?")[0]
         if path == "/dlna/media":
@@ -4196,6 +4713,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._camera_hd()
             elif path == "/api/cameras/stream":
                 self._camera_stream()
+            elif path == "/api/cameras/recordings":
+                self._camera_recordings()
+            elif path == "/api/cameras/playback":
+                self._camera_playback()
             elif path == "/api/phone":
                 self._json(phone_devices())
             elif path == "/api/sysinfo":
@@ -4446,12 +4967,14 @@ class Handler(BaseHTTPRequestHandler):
                     cams = [c for c in cams if c["id"] != cam_id] + [cam]
                     cameras_save(cams)
                     cam_hd_stop(cam_id)
+                    cam_play_stop(cam_id)
                     self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
             elif path == "/api/cameras/delete":
                 cam_id = str(data.get("id") or "")
                 cams = [c for c in cameras_load() if c["id"] != cam_id]
                 cameras_save(cams)
                 cam_hd_stop(cam_id)
+                cam_play_stop(cam_id)
                 self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
             elif path == "/api/cameras/discover":
                 try:

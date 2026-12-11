@@ -3143,6 +3143,109 @@ async function loadCameras() {
   } catch (e) { toast(e.message, true); }
 }
 
+/* ---- DVR recordings playback ---- */
+function camPlayDefaults() {
+  const t = new Date(Date.now() - 5 * 60000);
+  const p = n => String(n).padStart(2, "0");
+  return {
+    date: t.getFullYear() + "-" + p(t.getMonth() + 1) + "-" + p(t.getDate()),
+    time: p(t.getHours()) + ":" + p(t.getMinutes()),
+  };
+}
+
+function openCamPlay(c) {
+  if (!c) return;
+  state.camPlay = c;
+  camPlayStop();
+  const d = camPlayDefaults();
+  $("#cpName").textContent = c.name + " — saved recordings";
+  $("#cpDate").value = d.date;
+  $("#cpTime").value = d.time;
+  $("#cpStatus").textContent = "";
+  $("#cpList").innerHTML = "";
+  const dlg = $("#camPlayDialog");
+  if (!dlg.open) dlg.showModal();
+  loadCamRecords();
+}
+
+function camPlayStop() {
+  const v = $("#cpVideo");
+  if (!v) return;
+  v.onloadeddata = null;
+  v.onerror = null;
+  v.onended = null;
+  if (v.getAttribute("src")) {
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+  }
+  v.hidden = true;
+}
+
+async function loadCamRecords() {
+  const c = state.camPlay;
+  if (!c) return;
+  const box = $("#cpList");
+  const st = $("#cpStatus");
+  const day = $("#cpDate").value || camPlayDefaults().date;
+  st.textContent = "Reading the DVR's recording list…";
+  box.innerHTML = "";
+  try {
+    const r = await api("/api/cameras/recordings?id=" + enc(c.id) + "&date=" + enc(day));
+    if (state.camPlay !== c) return;
+    if (!r.has_ffmpeg) st.textContent = "Playback needs ffmpeg in the hub's bin folder.";
+    else if (r.error) st.textContent = r.error;
+    else st.textContent = "";
+    const files = r.files || [];
+    if (!files.length) {
+      box.innerHTML = `<p class="fine">No recordings for ${esc(day)}.</p>`;
+      return;
+    }
+    box.innerHTML = `<p class="fine">${files.length} recorded hour${files.length === 1 ? "" : "s"} — click one to start at its beginning, or pick a time above.</p>`
+      + files.map(f => `<button type="button" class="camplay-row" data-cp-start="${esc(f.start)}">
+        <span>${esc(f.start.slice(11, 16))} – ${esc(f.end.slice(11, 16))}</span>
+        <span class="fine">${fmtBytes(f.bytes)}</span></button>`).join("");
+  } catch (e) {
+    st.textContent = e.message;
+  }
+}
+
+function playCamRecording(atStart) {
+  const c = state.camPlay;
+  if (!c) return;
+  let day = $("#cpDate").value;
+  let time = $("#cpTime").value || "00:00";
+  if (atStart) {
+    day = atStart.slice(0, 10);
+    time = atStart.slice(11, 16);
+    $("#cpDate").value = day;
+    $("#cpTime").value = time;
+  }
+  if (!day) { toast("Pick a day first", true); return; }
+  const start = day + " " + (time.length === 5 ? time + ":00" : time);
+  const minutes = $("#cpLen").value || "10";
+  const v = $("#cpVideo");
+  camPlayStop();
+  $("#cpStatus").textContent = "Connecting to the DVR — it sends the file index first, so the first frame usually takes 10–20 seconds…";
+  v.hidden = false;
+  v.onloadeddata = () => {
+    if (state.camPlay === c) {
+      $("#cpStatus").textContent = "Playing from " + start + " · " + minutes + " minutes";
+    }
+  };
+  v.onerror = () => {
+    if (state.camPlay === c) {
+      $("#cpStatus").textContent = "The DVR did not deliver that recording — try another time or reload the day.";
+    }
+  };
+  v.onended = () => {
+    if (state.camPlay === c) $("#cpStatus").textContent = "Playback finished.";
+  };
+  v.src = "/api/cameras/playback?id=" + enc(c.id) + "&start=" + enc(start)
+    + "&minutes=" + enc(minutes);
+  v.play().catch(() => {});
+}
+
 function stopCamTimers() {
   (state.camTimers || []).forEach(t => clearTimeout(t));
   state.camTimers = [];
@@ -3256,6 +3359,7 @@ function renderCameras() {
         <button class="btn small" data-cam-mjpeg="${esc(c.id)}" title="Try the camera's MJPEG stream — only works if the camera encodes MJPEG">${svg("video")} MJPEG</button>
         <button class="btn small" data-cam-snap="${esc(c.id)}" title="Freeze one still frame">${svg("camera")} Snapshot</button>
         <button class="btn small" data-cam-full="${esc(c.id)}" title="Maximize — full-quality HD">${svg("scan")} Maximize</button>
+        <button class="btn small" data-cam-playback="${esc(c.id)}" title="Play the recordings saved on the DVR">${svg("hdd")} Playback</button>
         <button class="btn small" data-cam-edit="${esc(c.id)}">${svg("pencil")} Edit</button>
         <button class="btn small btn-danger" data-cam-del="${esc(c.id)}">${svg("trash")} Remove</button>
       </div>
@@ -3417,6 +3521,17 @@ function bindEvents() {
   $("#camStageLive").addEventListener("click", () => setCamStageQuality("snap"));
   $("#camStageMjpeg").addEventListener("click", () => setCamStageQuality("mjpeg"));
   $("#camStageSnap").addEventListener("click", () => setCamStageQuality("pause"));
+  $("#cpReload").addEventListener("click", loadCamRecords);
+  $("#cpDate").addEventListener("change", loadCamRecords);
+  $("#cpPlay").addEventListener("click", () => playCamRecording(""));
+  $("#cpList").addEventListener("click", e => {
+    const row = e.target.closest("[data-cp-start]");
+    if (row) playCamRecording(row.dataset.cpStart);
+  });
+  $("#camPlayDialog").addEventListener("close", () => {
+    state.camPlay = null;
+    camPlayStop();
+  });
   $("#cameraCards").addEventListener("dblclick", e => {
     const view = e.target.closest(".cam-view");
     if (!view) return;
@@ -3460,6 +3575,8 @@ function bindEvents() {
       if (c && img) openCamStage(c, img);
       return;
     }
+    const pb = e.target.closest("[data-cam-playback]");
+    if (pb) { openCamPlay(findCam(pb.dataset.camPlayback)); return; }
     const edit = e.target.closest("[data-cam-edit]");
     if (edit) { openCameraForm(findCam(edit.dataset.camEdit)); return; }
     const del = e.target.closest("[data-cam-del]");
