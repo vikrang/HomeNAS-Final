@@ -29,6 +29,7 @@ const state = {
   autostart: null,
   cameras: null,
   camTimers: [],
+  camStage: null,
   cloudProviders: null,
   cloudLoading: false,
   pair: null,
@@ -501,6 +502,7 @@ function fmtUptime(sec) {
 const VIEWS = ["home", "files", "twin", "media", "drives", "devices", "cameras", "printers", "tools", "install"];
 function setView(name, push = true) {
   if (!VIEWS.includes(name)) name = "home";
+  if (state.camStage && name !== "cameras") closeCamStage();
   state.view = name;
   document.body.dataset.view = name;
   $$(".tab").forEach(t => t.classList.toggle("is-active", t.dataset.view === name));
@@ -3143,6 +3145,35 @@ function stopCamTimers() {
   state.camTimers = [];
 }
 
+function openCamStage(cam, img) {
+  if (state.camStage) closeCamStage();
+  state.camStage = { cam, img, home: img.parentElement };
+  $("#camStageTitle").textContent = cam.name + " — " + cam.host;
+  $("#camStageBody").appendChild(img);
+  $("#camStage").hidden = false;
+  document.body.classList.add("cam-stage-open");
+  if (document.fullscreenEnabled && !document.fullscreenElement &&
+      document.documentElement.requestFullscreen) {
+    document.documentElement.requestFullscreen().catch(() => {});
+  }
+}
+
+function closeCamStage(discard) {
+  const stage = state.camStage;
+  if (!stage) return;
+  state.camStage = null;
+  if (!discard && stage.home && stage.home.isConnected) {
+    stage.home.appendChild(stage.img);
+  } else {
+    stage.img.remove();
+  }
+  $("#camStage").hidden = true;
+  document.body.classList.remove("cam-stage-open");
+  if (document.fullscreenElement && document.exitFullscreen) {
+    document.exitFullscreen().catch(() => {});
+  }
+}
+
 function startCamLoop(cam, img) {
   const step = () => {
     if (!img.isConnected) return;
@@ -3165,6 +3196,7 @@ function startCamLoop(cam, img) {
 function renderCameras() {
   const box = $("#cameraCards");
   if (!box) return;
+  if (state.camStage) closeCamStage(true);
   stopCamTimers();
   const cams = state.cameras || [];
   if (!cams.length) {
@@ -3188,7 +3220,7 @@ function renderCameras() {
         <button class="btn small" data-cam-live="${esc(c.id)}" title="Resume the auto-refreshing view">${svg("play")} Live</button>
         <button class="btn small" data-cam-mjpeg="${esc(c.id)}" title="Try the camera's MJPEG stream — only works if the camera encodes MJPEG">${svg("video")} MJPEG</button>
         <button class="btn small" data-cam-snap="${esc(c.id)}" title="Freeze one still frame">${svg("camera")} Snapshot</button>
-        <button class="btn small" data-cam-full="${esc(c.id)}" title="Full screen">${svg("scan")} Full screen</button>
+        <button class="btn small" data-cam-full="${esc(c.id)}" title="Maximize this camera">${svg("scan")} Maximize</button>
         <button class="btn small" data-cam-edit="${esc(c.id)}">${svg("pencil")} Edit</button>
         <button class="btn small btn-danger" data-cam-del="${esc(c.id)}">${svg("trash")} Remove</button>
       </div>
@@ -3261,6 +3293,39 @@ function bindEvents() {
       toast("Camera saved");
     } catch (err) { $("#camFormStatus").textContent = err.message; }
   });
+  $("#camStageExit").addEventListener("click", () => closeCamStage());
+  $("#camStageLive").addEventListener("click", () => {
+    const s = state.camStage;
+    if (!s) return;
+    s.img.dataset.mode = "snap";
+    s.img.src = camSnapshotUrl(s.cam);
+  });
+  $("#camStageMjpeg").addEventListener("click", () => {
+    const s = state.camStage;
+    if (!s) return;
+    s.img.dataset.mode = "mjpeg";
+    s.img.src = camStreamUrl(s.cam);
+  });
+  $("#camStageSnap").addEventListener("click", () => {
+    const s = state.camStage;
+    if (!s) return;
+    s.img.dataset.mode = "pause";
+    s.img.src = camSnapshotUrl(s.cam);
+  });
+  $("#cameraCards").addEventListener("dblclick", e => {
+    const view = e.target.closest(".cam-view");
+    if (!view) return;
+    const card = view.closest(".cam-card");
+    const c = findCam(card && card.dataset.cam);
+    const img = view.querySelector("img.cam-live");
+    if (c && img) openCamStage(c, img);
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && state.camStage) closeCamStage();
+  });
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement && state.camStage) closeCamStage();
+  });
   $("#cameraCards").addEventListener("click", async e => {
     const live = e.target.closest("[data-cam-live]");
     if (live) {
@@ -3285,8 +3350,9 @@ function bindEvents() {
     }
     const full = e.target.closest("[data-cam-full]");
     if (full) {
+      const c = findCam(full.dataset.camFull);
       const img = full.closest(".cam-card").querySelector("img");
-      if (img && img.requestFullscreen) img.requestFullscreen();
+      if (c && img) openCamStage(c, img);
       return;
     }
     const edit = e.target.closest("[data-cam-edit]");
