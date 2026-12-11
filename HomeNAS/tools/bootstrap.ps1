@@ -96,10 +96,17 @@ if ($LASTEXITCODE -ne 0) { Show-Error 'Could not prepare config. See data\hub.lo
 try {
     $startup = [Environment]::GetFolderPath('Startup')
     $lnkPath = Join-Path $startup 'HomeNAS Hub.lnk'
-    if (-not (Test-Path -LiteralPath $lnkPath)) {
+    $want = Join-Path $Root 'HomeNAS.bat'
+    $stale = $true
+    if (Test-Path -LiteralPath $lnkPath) {
+        $shell = New-Object -ComObject WScript.Shell
+        $cur = $shell.CreateShortcut($lnkPath)
+        $stale = ($cur.TargetPath -ne $want) -or ($cur.WorkingDirectory -ne $Root)
+    }
+    if ($stale) {
         $shell = New-Object -ComObject WScript.Shell
         $lnk = $shell.CreateShortcut($lnkPath)
-        $lnk.TargetPath = Join-Path $Root 'HomeNAS.bat'
+        $lnk.TargetPath = $want
         $lnk.WorkingDirectory = $Root
         $lnk.WindowStyle = 7
         $lnk.Description = 'Start HomeNAS hub and file server'
@@ -111,6 +118,24 @@ try {
 
 # ---- start the file engine if needed ----
 & $python $pyArgs --ensure-engine | Out-Null
+
+# ---- one hub only: replace a hub started from another (older) copy ----
+if (Test-Port $Port) {
+    try {
+        $owner = (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop |
+                  Select-Object -First 1).OwningProcess
+        $cmd = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $owner)).CommandLine
+        $localVer = (Get-Content -LiteralPath (Join-Path $Root 'version.json') -Raw -ErrorAction Stop |
+                     ConvertFrom-Json).version
+        $served = Invoke-RestMethod -Uri ('http://127.0.0.1:' + $Port + '/api/status') -TimeoutSec 3
+        $foreign = $cmd -and ($cmd -notlike ('*' + $Hub + '*'))
+        $old = $served.ok -and $served.version -and ($served.version -ne $localVer)
+        if ($foreign -or $old) {
+            Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
+    } catch { }
+}
 
 # ---- start the hub if needed ----
 if (-not (Test-Port $Port)) {

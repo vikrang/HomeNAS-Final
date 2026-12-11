@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.2"
+VERSION = "3.3"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -1218,11 +1218,15 @@ def arp_ips(mac):
 
 def read_devices():
     devices = []
+    seen = set()
     for line in read_text(ROOT / "devices.ini").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         name, rest = line.split("=", 1)
+        if name.strip().lower() in seen:
+            continue
+        seen.add(name.strip().lower())
         parts = [p.strip() for p in rest.split(",")]
         mac = parts[0]
         host = parts[1] if len(parts) > 1 and parts[1] else name.strip()

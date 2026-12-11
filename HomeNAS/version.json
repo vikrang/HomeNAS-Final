@@ -1,4 +1,4 @@
 {
- "version": "3.2",
- "notes": "Cover search now finds real tracks: filenames with underscores or extra words are cleaned, and song titles are searched too, not just albums; a cover you pick replaces the old one instantly (cache-busted). Files that Windows shows but cannot read (phone/cloud placeholders, locked files) now give a clear error instead of a broken stream. Rail drive picker, peer streaming and the local power buttons are unchanged from 3.1. APK 2.5 unchanged — the phone loads this UI."
+ "version": "3.3",
+ "notes": "Wake-on-LAN targets now sit at the top of the Devices page, so on a phone the PCs you can wake appear before the network scanner. Startup is fixed too: the sign-in shortcut now always launches this installed copy, and a hub started from an older folder is replaced, so the phone no longer talks to a stale 2.1 dashboard with a one-PC device list. Duplicate devices.ini lines are ignored. Cover search, peer streaming and the rail drive picker are unchanged from 3.2. APK 2.5 unchanged."
 }
