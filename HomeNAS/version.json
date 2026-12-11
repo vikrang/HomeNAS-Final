@@ -1,4 +1,4 @@
 {
- "version": "3.4.1",
- "notes": "Cameras view gains a Maximize option: click Maximize (or double-click a camera) to fill the whole screen — native browser full screen where allowed — with Live, MJPEG, Snapshot and Exit buttons; Esc or Exit returns to the grid. 3.4.0 added the Cameras tab itself: add a Dahua/Hikvision-style IP camera, the hub signs in with HTTP Digest and refreshes a JPEG view about every second; credentials stay local in data/cameras.json. Everything else is unchanged from 3.3.1."
+ "version": "3.4.2",
+ "notes": "Cameras: bring in every camera on a DVR/NVR at once (Find all channels) and watch each one in full-quality HD in the maximized view — the hub now decodes the 1080p main stream with ffmpeg instead of the 352x288 snapshot channel. 3.4.1 added the full-screen Maximize view; 3.4.0 added the Cameras tab. Credentials stay local in data/cameras.json. Everything else is unchanged from 3.3.1."
 }

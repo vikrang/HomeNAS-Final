@@ -517,7 +517,7 @@
       <div class="view-head">
         <div>
           <h2 class="view-title">Cameras &amp; CCTV</h2>
-          <p class="fine">Watch the IP cameras on your LAN. This hub signs in to each camera, pulls a fresh JPEG snapshot about every second and shows it here — no VLC, no plugin, no cloud. If a camera serves a real MJPEG stream, the MJPEG button plays it live.</p>
+          <p class="fine">Watch the cameras on your LAN. The hub signs in to each camera and refreshes a JPEG view about every second — no VLC, no plugin, no cloud. Maximizing a camera plays its full-quality HD stream (1080p); the grid stays light. DVRs/NVRs: use <b>Find all channels</b> to bring in every camera at once.</p>
         </div>
         <div class="head-tools">
           <button class="btn small" id="cameraAddBtn"><svg class="i"><use href="#i-plus"/></svg> Add camera</button>
@@ -529,7 +529,7 @@
           <h2><svg class="i"><use href="#i-camera"/></svg> Camera details</h2>
           <button class="icon-btn small" id="cameraFormClose" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
         </div>
-        <p class="fine">Works with Dahua, Hikvision-style cameras that expose a JPEG snapshot and an MJPEG stream over HTTP. For 192.168.1.6 use channel 1 and sub stream (subtype 1 — snapshots work even when the stream is H.265).</p>
+        <p class="fine">Works with Dahua, Hikvision-style cameras and DVRs that expose HTTP snapshots. For a multi-camera DVR enter its address and login once, then press <b>Find all channels</b> to add every camera on it. Maximize any camera for the 1080p main stream (needs ffmpeg on the hub — already included on this installation).</p>
         <form id="cameraForm" class="camera-form">
           <input type="hidden" id="camId" value="">
           <label>Name<input class="input" id="camName" value="Camera" required></label>
@@ -539,14 +539,16 @@
           <label>Password<input class="input" id="camPass" type="password" autocomplete="current-password" placeholder="camera password"></label>
           <label>Channel<input class="input" id="camChannel" type="number" value="1" min="1"></label>
           <label>Stream<select class="input" id="camSubtype">
-            <option value="1" selected>Sub — smooth MJPEG (recommended)</option>
+            <option value="1" selected>Sub — light, for the grid</option>
             <option value="0">Main — only if camera encodes MJPEG</option>
           </select></label>
           <div class="mini-actions">
             <button class="btn btn-primary small" type="submit">Save camera</button>
+            <button class="btn small" type="button" id="cameraScanBtn"><svg class="i"><use href="#i-search"/></svg> Find all channels</button>
             <button class="btn small" type="button" id="cameraCancelBtn">Cancel</button>
             <span class="fine" id="camFormStatus"></span>
           </div>
+          <div class="cam-scan" id="camScanResults" hidden></div>
         </form>
       </article>
     </section>
@@ -728,10 +730,11 @@
   <span class="cam-stage-title" id="camStageTitle"></span>
   <div class="cam-stage-body" id="camStageBody"></div>
   <div class="cam-stage-bar">
-    <button class="btn small" id="camStageLive"><svg class="i"><use href="#i-play"/></svg> Live</button>
-    <button class="btn small" id="camStageMjpeg"><svg class="i"><use href="#i-video"/></svg> MJPEG</button>
-    <button class="btn small" id="camStageSnap"><svg class="i"><use href="#i-camera"/></svg> Snapshot</button>
-    <button class="btn small btn-primary" id="camStageExit"><svg class="i"><use href="#i-x"/></svg> Exit full screen</button>
+    <button class="btn small btn-primary" id="camStageHd"><svg class="i"><use href="#i-video"/></svg> HD</button>
+    <button class="btn small" id="camStageLive"><svg class="i"><use href="#i-play"/></svg> Standard</button>
+    <button class="btn small" id="camStageMjpeg"><svg class="i"><use href="#i-tv"/></svg> MJPEG</button>
+    <button class="btn small" id="camStageSnap"><svg class="i"><use href="#i-camera"/></svg> Still</button>
+    <button class="btn small" id="camStageExit"><svg class="i"><use href="#i-x"/></svg> Exit full screen</button>
   </div>
 </div>
 

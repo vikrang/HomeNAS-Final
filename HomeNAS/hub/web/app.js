@@ -3131,6 +3131,9 @@ function camStreamUrl(c) {
 function camSnapshotUrl(c) {
   return "/api/cameras/snapshot?id=" + enc(c.id) + "&t=" + Date.now();
 }
+function camHdUrl(c) {
+  return "/api/cameras/hd?id=" + enc(c.id) + "&t=" + Date.now();
+}
 
 async function loadCameras() {
   try {
@@ -3147,22 +3150,49 @@ function stopCamTimers() {
 
 function openCamStage(cam, img) {
   if (state.camStage) closeCamStage();
-  state.camStage = { cam, img, home: img.parentElement };
-  $("#camStageTitle").textContent = cam.name + " — " + cam.host;
+  state.camStage = { cam, img, home: img.parentElement, hdFail: false, onErr: null };
+  $("#camStageTitle").textContent = cam.name + " — " + cam.host + " · channel " + cam.channel;
   $("#camStageBody").appendChild(img);
   $("#camStage").hidden = false;
   document.body.classList.add("cam-stage-open");
+  const onErr = () => {
+    const s = state.camStage;
+    if (!s || s.img !== img || s.hdFail) return;
+    s.hdFail = true;
+    setCamStageQuality("snap");
+    toast("HD view unavailable on this hub — showing standard quality");
+  };
+  state.camStage.onErr = onErr;
+  img.addEventListener("error", onErr);
+  setCamStageQuality("hd");
   if (document.fullscreenEnabled && !document.fullscreenElement &&
       document.documentElement.requestFullscreen) {
     document.documentElement.requestFullscreen().catch(() => {});
   }
 }
 
+function setCamStageQuality(mode) {
+  const s = state.camStage;
+  if (!s) return;
+  if (mode === "hd" && s.hdFail) mode = "snap";
+  s.img.dataset.mode = mode;
+  if (mode === "hd") s.img.src = camHdUrl(s.cam);
+  else if (mode === "mjpeg") s.img.src = camStreamUrl(s.cam);
+  else if (mode === "pause") s.img.src = s.hdFail ? camSnapshotUrl(s.cam) : camHdUrl(s.cam);
+  else s.img.src = camSnapshotUrl(s.cam);
+  const live = mode === "snap" || mode === "pause";
+  $("#camStageHd").classList.toggle("btn-primary", mode === "hd");
+  $("#camStageLive").classList.toggle("btn-primary", live);
+}
+
 function closeCamStage(discard) {
   const stage = state.camStage;
   if (!stage) return;
   state.camStage = null;
+  if (stage.onErr) stage.img.removeEventListener("error", stage.onErr);
   if (!discard && stage.home && stage.home.isConnected) {
+    stage.img.dataset.mode = "snap";
+    stage.img.src = camSnapshotUrl(stage.cam);
     stage.home.appendChild(stage.img);
   } else {
     stage.img.remove();
@@ -3181,14 +3211,19 @@ function startCamLoop(cam, img) {
       state.camTimers.push(setTimeout(step, 1000));
       return;
     }
-    if (img.dataset.mode !== "snap") {
+    const mode = img.dataset.mode;
+    if (mode === "snap") {
+      img.src = camSnapshotUrl(cam);
+    } else if (mode === "hd") {
+      img.src = camHdUrl(cam);
+    } else {
       state.camTimers.push(setTimeout(step, 400));
       return;
     }
-    img.src = camSnapshotUrl(cam);
     /* the next frame is scheduled by the load / error handlers below */
   };
-  img.addEventListener("load", () => state.camTimers.push(setTimeout(step, 200)));
+  img.addEventListener("load", () => state.camTimers.push(
+    setTimeout(step, img.dataset.mode === "hd" ? 350 : 200)));
   img.addEventListener("error", () => state.camTimers.push(setTimeout(step, 1200)));
   step();
 }
@@ -3220,7 +3255,7 @@ function renderCameras() {
         <button class="btn small" data-cam-live="${esc(c.id)}" title="Resume the auto-refreshing view">${svg("play")} Live</button>
         <button class="btn small" data-cam-mjpeg="${esc(c.id)}" title="Try the camera's MJPEG stream — only works if the camera encodes MJPEG">${svg("video")} MJPEG</button>
         <button class="btn small" data-cam-snap="${esc(c.id)}" title="Freeze one still frame">${svg("camera")} Snapshot</button>
-        <button class="btn small" data-cam-full="${esc(c.id)}" title="Maximize this camera">${svg("scan")} Maximize</button>
+        <button class="btn small" data-cam-full="${esc(c.id)}" title="Maximize — full-quality HD">${svg("scan")} Maximize</button>
         <button class="btn small" data-cam-edit="${esc(c.id)}">${svg("pencil")} Edit</button>
         <button class="btn small btn-danger" data-cam-del="${esc(c.id)}">${svg("trash")} Remove</button>
       </div>
@@ -3230,11 +3265,11 @@ function renderCameras() {
     img.addEventListener("error", () => {
       img._errs = (img._errs || 0) + 1;
       if (img.dataset.mode === "mjpeg") img.dataset.mode = "snap";
-      if (img._errs >= 3) view.classList.add("is-offline");
+      if (view && img._errs >= 3) view.classList.add("is-offline");
     });
     img.addEventListener("load", () => {
       img._errs = 0;
-      view.classList.remove("is-offline");
+      if (view) view.classList.remove("is-offline");
     });
   });
   cams.forEach(c => {
@@ -3257,7 +3292,90 @@ function openCameraForm(c) {
   $("#camChannel").value = c ? c.channel : 1;
   $("#camSubtype").value = c ? String(c.subtype) : "1";
   $("#camFormStatus").textContent = "";
+  const scan = $("#camScanResults");
+  if (scan) { scan.hidden = true; scan.innerHTML = ""; }
   card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+async function scanCameraChannels() {
+  const status = $("#camFormStatus");
+  const body = {
+    id: $("#camId").value || "",
+    host: $("#camHost").value.trim(),
+    port: Number($("#camPort").value) || 80,
+    user: $("#camUser").value.trim(),
+    password: $("#camPass").value,
+  };
+  if (!body.host) { status.textContent = "Enter the DVR address first"; return; }
+  status.textContent = "Scanning channels…";
+  try {
+    const r = await api("/api/cameras/discover", body);
+    status.textContent = r.hd ? "" : "HD view needs ffmpeg on the hub";
+    renderCamScan(r.channels || []);
+  } catch (e) {
+    status.textContent = e.message;
+  }
+}
+
+function renderCamScan(channels) {
+  const box = $("#camScanResults");
+  if (!box) return;
+  box.hidden = false;
+  if (!channels.length) {
+    box.innerHTML = `<p class="fine">No channels answered — check the address, login and that the device is switched on.</p>`;
+    return;
+  }
+  const host = $("#camHost").value.trim();
+  const port = Number($("#camPort").value) || 80;
+  const have = new Set((state.cameras || [])
+    .filter(c => c.host === host && Number(c.port) === port)
+    .map(c => Number(c.channel)));
+  box.innerHTML = `<div class="cam-scan-head"><b>${channels.length} channel${channels.length === 1 ? "" : "s"} found</b>
+      <span class="fine">Name each camera, untick what you don't want, then add them all.</span></div>`
+    + channels.map(ch => {
+      const added = have.has(Number(ch.channel));
+      return `<label class="cam-scan-row">
+        <input type="checkbox" data-scan-ch="${ch.channel}" ${added ? "disabled" : "checked"}>
+        <input class="input" data-scan-name="${ch.channel}" value="${esc(ch.name)}" ${added ? "disabled" : ""}>
+        <span class="fine">${added ? "already added" : "channel " + ch.channel}</span>
+      </label>`;
+    }).join("")
+    + `<div class="mini-actions"><button class="btn btn-primary small" type="button" id="camScanAdd">Add selected cameras</button></div>`;
+  const add = $("#camScanAdd");
+  if (add) add.addEventListener("click", addScannedCameras);
+}
+
+async function addScannedCameras() {
+  const host = $("#camHost").value.trim();
+  const port = Number($("#camPort").value) || 80;
+  const user = $("#camUser").value.trim();
+  const password = $("#camPass").value;
+  const picks = Array.from($$("#camScanResults [data-scan-ch]"))
+    .filter(cb => cb.checked && !cb.disabled);
+  if (!picks.length) { toast("Select at least one camera", true); return; }
+  const btn = $("#camScanAdd");
+  if (btn) btn.disabled = true;
+  let added = 0;
+  try {
+    for (const cb of picks) {
+      const ch = Number(cb.dataset.scanCh);
+      const nameEl = document.querySelector('[data-scan-name="' + ch + '"]');
+      const name = (nameEl && nameEl.value.trim()) || ("Channel " + ch);
+      const r = await api("/api/cameras/save", { camera: {
+        name, host, port, user, password, channel: ch, subtype: 1,
+      }});
+      if (r.cameras) state.cameras = r.cameras;
+      added++;
+    }
+    $("#cameraFormCard").hidden = true;
+    $("#cameraCards").innerHTML = "";
+    renderCameras();
+    toast(added + " camera" + (added === 1 ? "" : "s") + " added");
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 /* ---------------------------------------------------------------- events */
@@ -3269,6 +3387,7 @@ function bindEvents() {
   $$("[data-go]").forEach(b => b.addEventListener("click", () => setView(b.dataset.go)));
 
   $("#cameraAddBtn").addEventListener("click", () => openCameraForm(null));
+  $("#cameraScanBtn").addEventListener("click", scanCameraChannels);
   $("#cameraFormClose").addEventListener("click", () => { $("#cameraFormCard").hidden = true; });
   $("#cameraCancelBtn").addEventListener("click", () => { $("#cameraFormCard").hidden = true; });
   $("#cameraForm").addEventListener("submit", async e => {
@@ -3294,24 +3413,10 @@ function bindEvents() {
     } catch (err) { $("#camFormStatus").textContent = err.message; }
   });
   $("#camStageExit").addEventListener("click", () => closeCamStage());
-  $("#camStageLive").addEventListener("click", () => {
-    const s = state.camStage;
-    if (!s) return;
-    s.img.dataset.mode = "snap";
-    s.img.src = camSnapshotUrl(s.cam);
-  });
-  $("#camStageMjpeg").addEventListener("click", () => {
-    const s = state.camStage;
-    if (!s) return;
-    s.img.dataset.mode = "mjpeg";
-    s.img.src = camStreamUrl(s.cam);
-  });
-  $("#camStageSnap").addEventListener("click", () => {
-    const s = state.camStage;
-    if (!s) return;
-    s.img.dataset.mode = "pause";
-    s.img.src = camSnapshotUrl(s.cam);
-  });
+  $("#camStageHd").addEventListener("click", () => setCamStageQuality("hd"));
+  $("#camStageLive").addEventListener("click", () => setCamStageQuality("snap"));
+  $("#camStageMjpeg").addEventListener("click", () => setCamStageQuality("mjpeg"));
+  $("#camStageSnap").addEventListener("click", () => setCamStageQuality("pause"));
   $("#cameraCards").addEventListener("dblclick", e => {
     const view = e.target.closest(".cam-view");
     if (!view) return;

@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.4.1"
+VERSION = "3.4.2"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -3296,6 +3296,8 @@ _CAM_SNAPSHOT = {}
 CAMERA_DEFAULTS = {
     "snapshot_path": "/cgi-bin/snapshot.cgi",
     "mjpeg_path": "/cgi-bin/mjpg/video.cgi",
+    "rtsp_path": "/cam/realmonitor",
+    "rtsp_port": 554,
 }
 
 
@@ -3314,6 +3316,10 @@ def camera_norm(raw, idx=0):
     except (TypeError, ValueError):
         channel = 1
     subtype = 1 if str(raw.get("subtype") or "1") == "1" else 0
+    try:
+        rtsp_port = int(raw.get("rtsp_port") or CAMERA_DEFAULTS["rtsp_port"])
+    except (TypeError, ValueError):
+        rtsp_port = CAMERA_DEFAULTS["rtsp_port"]
     name = str(raw.get("name") or "").strip() or "Camera %d" % (idx + 1)
     return {
         "id": str(raw.get("id") or "").strip() or "cam%d" % (idx + 1),
@@ -3326,6 +3332,8 @@ def camera_norm(raw, idx=0):
         "subtype": subtype,
         "snapshot_path": str(raw.get("snapshot_path") or CAMERA_DEFAULTS["snapshot_path"]),
         "mjpeg_path": str(raw.get("mjpeg_path") or CAMERA_DEFAULTS["mjpeg_path"]),
+        "rtsp_path": str(raw.get("rtsp_path") or CAMERA_DEFAULTS["rtsp_path"]),
+        "rtsp_port": max(1, min(65535, rtsp_port)),
     }
 
 
@@ -3401,6 +3409,182 @@ def camera_snapshot(cam, max_age=0.6):
             if attempt == 0:
                 time.sleep(0.15)
     raise err
+
+
+def camera_http(cam, path, timeout=10):
+    req = urllib.request.Request("http://%s:%d%s" % (cam["host"], cam["port"], path))
+    req.add_header("User-Agent", "HomeNAS/%s" % VERSION)
+    return camera_opener(cam).open(req, timeout=timeout)
+
+
+def camera_discover(host, port, user, password):
+    """Probe a DVR/NVR: return the channels that answer with a JPEG snapshot."""
+    probe = camera_norm({"host": host, "port": port, "user": user,
+                         "password": password}, 0)
+    if not probe:
+        raise ValueError("host required")
+    titles = {}
+    try:
+        upstream = camera_http(probe, "/cgi-bin/configManager.cgi"
+                                       "?action=getConfig&name=ChannelTitle", timeout=8)
+        try:
+            text = upstream.read(262144).decode("utf-8", "replace")
+        finally:
+            upstream.close()
+        for m in re.finditer(r"ChannelTitle\[(\d+)\]\.Name=(.*)", text):
+            titles[int(m.group(1)) + 1] = m.group(2).strip()
+    except Exception:
+        pass
+    found = []
+    candidates = sorted(titles.keys()) or list(range(1, 17))
+    for ch in candidates[:32]:
+        test = dict(probe, channel=ch)
+        try:
+            upstream = camera_fetch(test, "snapshot", timeout=4)
+            try:
+                ctype = upstream.headers.get("Content-Type") or ""
+                head = upstream.read(16)
+            finally:
+                upstream.close()
+            if ctype.startswith("image/") and head[:2] == b"\xff\xd8":
+                found.append({"channel": ch,
+                              "name": titles.get(ch) or "Channel %d" % ch})
+        except Exception:
+            continue
+    return found
+
+
+# ------------------------------------------------------- camera HD (main stream)
+# The snapshot.cgi endpoint of many DVRs only returns the low-res JPEG channel.
+# For the full-quality picture the hub decodes the camera's main RTSP stream with
+# ffmpeg (HomeNAS\bin\ffmpeg.exe, or ffmpeg on PATH) and keeps one fresh JPEG.
+CAM_HD_DIR = DATA / "camhd"
+_CAM_HD = {}
+_CAM_HD_LOCK = threading.Lock()
+_CAM_HD_REAPER = [False]
+
+
+def ffmpeg_binary():
+    exe = "ffmpeg.exe" if IS_WIN else "ffmpeg"
+    local = ROOT / "bin" / exe
+    if local.is_file():
+        return str(local)
+    return shutil.which("ffmpeg") or ""
+
+
+def camera_rtsp_url(cam):
+    user = urllib.parse.quote(str(cam.get("user") or ""), safe="")
+    pwd = urllib.parse.quote(str(cam.get("password") or ""), safe="")
+    auth = (user + ":" + pwd + "@") if (user or pwd) else ""
+    path = str(cam.get("rtsp_path") or CAMERA_DEFAULTS["rtsp_path"])
+    sep = "&" if "?" in path else "?"
+    return "rtsp://%s%s:%d%s%schannel=%d&subtype=0" % (
+        auth, cam["host"], cam.get("rtsp_port") or 554, path, sep, cam["channel"])
+
+
+def cam_hd_stop(cam_id):
+    with _CAM_HD_LOCK:
+        ent = _CAM_HD.pop(cam_id, None)
+    if not ent:
+        return
+    try:
+        proc = ent.get("proc")
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+    except Exception:
+        pass
+    try:
+        logf = ent.get("log")
+        if logf:
+            logf.close()
+    except Exception:
+        pass
+
+
+def _cam_hd_reap():
+    while True:
+        time.sleep(15)
+        now = time.time()
+        with _CAM_HD_LOCK:
+            stale = [cid for cid, ent in _CAM_HD.items()
+                     if now - ent.get("last", 0) > 90
+                     or (ent.get("proc") and ent["proc"].poll() is not None
+                         and now - ent.get("last", 0) > 15)]
+        for cid in stale:
+            cam_hd_stop(cid)
+
+
+def cam_hd_start(cam):
+    """Ensure a decoder for this camera is running; returns its state entry."""
+    now = time.time()
+    with _CAM_HD_LOCK:
+        ent = _CAM_HD.get(cam["id"])
+        if ent and ent["proc"].poll() is None:
+            ent["last"] = now
+            return ent
+        binary = ffmpeg_binary()
+        if not binary:
+            raise RuntimeError("HD view needs ffmpeg in the HomeNAS bin folder")
+        CAM_HD_DIR.mkdir(parents=True, exist_ok=True)
+        out = CAM_HD_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", cam["id"]) + ".jpg")
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        logf = open(CAM_HD_DIR / (out.stem + ".log"), "wb")
+        args = [binary, "-hide_banner", "-loglevel", "warning",
+                "-rtsp_transport", "tcp", "-timeout", "8000000",
+                "-i", camera_rtsp_url(cam),
+                "-an", "-vf", "fps=1", "-q:v", "3", "-t", "600",
+                "-f", "image2", "-update", "1", "-y", str(out)]
+        kw = {"creationflags": 0x08000000} if IS_WIN else {}
+        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=logf,
+                                close_fds=True, **kw)
+        ent = {"proc": proc, "last": now, "out": out, "log": logf,
+               "started": now}
+        _CAM_HD[cam["id"]] = ent
+        if not _CAM_HD_REAPER[0]:
+            _CAM_HD_REAPER[0] = True
+            threading.Thread(target=_cam_hd_reap, daemon=True).start()
+        return ent
+
+
+def camera_hd(cam, wait=9.0):
+    """One freshly decoded main-stream JPEG, waiting briefly for the first frame."""
+    ent = cam_hd_start(cam)
+    out = ent["out"]
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        proc = ent["proc"]
+        if proc.poll() is not None:
+            text = ""
+            try:
+                ent["log"].flush()
+                text = (CAM_HD_DIR / (out.stem + ".log")).read_text(
+                    "utf-8", "replace").strip().splitlines()[-1:]
+                text = text[0] if text else ""
+            except Exception:
+                pass
+            raise RuntimeError("camera stream closed%s" % (": " + text if text else ""))
+        try:
+            mtime = out.stat().st_mtime
+        except OSError:
+            mtime = 0
+        fresh = mtime >= ent["started"] - 0.5 and time.time() - mtime < 10
+        if fresh:
+            try:
+                data = out.read_bytes()
+            except OSError:
+                data = b""
+            if (len(data) > 2000 and data[:2] == b"\xff\xd8"
+                    and data[-2:] == b"\xff\xd9"):
+                ent["last"] = time.time()
+                return data
+        time.sleep(0.12)
+    ent["last"] = time.time()
+    raise RuntimeError("camera stream did not deliver a frame in time")
 
 
 # ---------------------------------------------------------------- windows tools
@@ -3768,6 +3952,18 @@ class Handler(BaseHTTPRequestHandler):
             log("camera snapshot %s failed: %r" % (cam["id"], e))
             self._json({"ok": False, "error": "camera unreachable: %s" % e}, 502)
 
+    def _camera_hd(self):
+        cam = self._camera_by_id()
+        if not cam:
+            self._json({"ok": False, "error": "camera not found"}, 404)
+            return
+        try:
+            data = camera_hd(cam)
+            self._send(200, data, "image/jpeg")
+        except Exception as e:
+            log("camera hd %s failed: %r" % (cam["id"], e))
+            self._json({"ok": False, "error": "HD view unavailable: %s" % e}, 502)
+
     def _camera_stream(self):
         cam = self._camera_by_id()
         if not cam:
@@ -3996,6 +4192,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
             elif path == "/api/cameras/snapshot":
                 self._camera_snapshot()
+            elif path == "/api/cameras/hd":
+                self._camera_hd()
             elif path == "/api/cameras/stream":
                 self._camera_stream()
             elif path == "/api/phone":
@@ -4247,12 +4445,34 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     cams = [c for c in cams if c["id"] != cam_id] + [cam]
                     cameras_save(cams)
+                    cam_hd_stop(cam_id)
                     self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
             elif path == "/api/cameras/delete":
                 cam_id = str(data.get("id") or "")
                 cams = [c for c in cameras_load() if c["id"] != cam_id]
                 cameras_save(cams)
+                cam_hd_stop(cam_id)
                 self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
+            elif path == "/api/cameras/discover":
+                try:
+                    host = str(data.get("host") or "").strip()
+                    port = data.get("port") or 80
+                    user = str(data.get("user") or "")
+                    password = str(data.get("password") or "")
+                    cam_id = str(data.get("id") or "").strip()
+                    if cam_id:
+                        old = next((c for c in cameras_load() if c["id"] == cam_id), None)
+                        if old:
+                            host = host or old["host"]
+                            user = user or old["user"]
+                            password = password or old["password"]
+                    found = camera_discover(host, port, user, password)
+                    self._json({"ok": True, "channels": found,
+                                "hd": bool(ffmpeg_binary())})
+                except Exception as e:
+                    log("camera discover failed: %r" % e)
+                    self._json({"ok": False,
+                                "error": "device did not answer: %s" % e}, 502)
             elif path == "/api/autostart":
                 self._json(autostart_set(bool(data.get("enabled"))))
             elif path == "/api/printer/test":
