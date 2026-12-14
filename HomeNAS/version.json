@@ -1,4 +1,4 @@
 {
- "version": "3.4.3",
- "notes": "Cameras: play the recordings saved on your DVR. Open a camera card, press Playback, pick a day and a start time — the hub streams the DVR's own recording through its playback tunnel and transcodes it to 1080p H.264 in the browser. The list of recorded hours comes straight from the DVR. 3.4.2 added all-channel import and the full-quality HD Maximize view; 3.4.0 added the Cameras tab. Credentials stay local in data/cameras.json."
+ "version": "3.4.5",
+ "notes": "Boot scripts: the hub starts every *.py in scripts/autostart_py/ (and any paths listed in scripts/autostart_scripts.txt) when it starts, so they come up with the boot task. Each script logs to data/logs/. 3.4.4 keeps devices.ini and the config files on every start; 3.4.3 added DVR recordings playback."
 }

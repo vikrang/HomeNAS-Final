@@ -1,0 +1,8 @@
+# HomeNAS - extra boot scripts
+#
+# One script per line:  <path.py> [arguments]
+# Absolute paths are best; relative paths are resolved from the
+# HomeNAS folder. Lines starting with # are ignored.
+#
+# Example:
+# D:\Backups\nightly_copy.py --target E:\Backups

@@ -534,7 +534,11 @@ function setView(name, push = true) {
       else scanMedia();
     }
   }
-  if (name === "twin") twinInit();
+  if (name === "twin") {
+    twinInit();
+    // Peers come from the LAN scan, which otherwise only the Devices page runs.
+    ensureLan().then(() => { if (state.view === "twin") twinRefreshHosts(); });
+  }
   if (name === "drives" && state.status) renderDrivesView(state.status);
   if (name === "devices" && state.status) renderDevices(state.status);
   if (name === "devices") {
@@ -1689,17 +1693,40 @@ async function scanLan(force = false) {
   state.lanBusy = true;
   const btn = $("#lanScanBtn");
   if (btn) btn.disabled = true;
-  $("#lanHint").textContent = "Scanning the LAN… ping sweep + ARP + service ports (about 5–10 seconds).";
-  $("#lanList").innerHTML = `<p class="fine">Scanning…</p>`;
+  const hint = $("#lanHint");
+  if (hint) hint.textContent = "Scanning the LAN… ping sweep + ARP + service ports (about 5–10 seconds).";
+  const list = $("#lanList");
+  if (list) list.innerHTML = `<p class="fine">Scanning…</p>`;
   try {
     state.lan = await api("/api/lan/scan" + (force ? "?force=1" : ""));
     renderLan();
   } catch (e) {
-    $("#lanList").innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
+    if (list) list.innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
     toast(e.message, true);
   } finally {
     state.lanBusy = false;
     if (btn) btn.disabled = false;
+  }
+}
+
+// Some panels (Twin, peer pickers) need the LAN scan, but it is normally only
+// triggered by the Devices page. Without it they see just this PC.
+async function ensureLan() {
+  const stale = !state.lan || (Date.now() / 1000 - (state.lan.scanned || 0) > 60);
+  if (!stale || state.lanBusy) return;
+  await scanLan();
+}
+
+function twinRefreshHosts() {
+  twinFillHosts();
+  const t = state.twin;
+  if (!t.ready) return;
+  const other = peerMachines().find(m => m.value !== t.l.host);
+  if (t.r.host === t.l.host && other) {
+    t.r.host = other.value;
+    const sel = $("#cmdHostR");
+    if (sel) sel.value = other.value;
+    twinLoad("r");
   }
 }
 

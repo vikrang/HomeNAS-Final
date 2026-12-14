@@ -7,6 +7,9 @@ Stdlib only. Runs on Windows and Linux.
   hub.py --build-config  regenerate config/config.yaml from sources.txt
   hub.py --ensure-engine start the file engine if it is not running
   hub.py --restart-engine
+
+Boot scripts: any *.py under scripts/autostart_py/ (or paths listed in
+scripts/autostart_scripts.txt) start together with the hub, logs in data/logs/.
 """
 
 import argparse
@@ -23,6 +26,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import struct
@@ -42,10 +46,13 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.4.3"
+VERSION = "3.4.5"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
+SCRIPTS = ROOT / "scripts"
+AUTOSTART = SCRIPTS / "autostart_py"
+AUTOSTART_LIST = SCRIPTS / "autostart_scripts.txt"
 WEB = Path(__file__).resolve().parent / "web"
 APK = ROOT / "apps" / "HomeNAS-Phone.apk"
 if not APK.is_file():
@@ -192,8 +199,29 @@ def local_mac():
 
 
 def ensure_files():
-    for d in ("config", "data", "Shares", "bin", "apps"):
+    for d in ("config", "data", "Shares", "bin", "apps", "scripts", "scripts/autostart_py"):
         (ROOT / d).mkdir(parents=True, exist_ok=True)
+
+    readme = AUTOSTART / "README.txt"
+    if not readme.exists():
+        write_text(readme, (
+            "HomeNAS - boot scripts\n\n"
+            "Drop *.py files in this folder. The hub starts each one when it\n"
+            "starts (including at boot when the hub task runs), and logs their\n"
+            "output to data\\logs\\<script-name>.log.\n\n"
+            "Files whose name starts with _ are ignored. Scripts run with the\n"
+            "same Python that runs the hub and, at boot, as SYSTEM - so they\n"
+            "must be headless (no windows or desktop interaction).\n"))
+    if not AUTOSTART_LIST.exists():
+        write_text(AUTOSTART_LIST, (
+            "# HomeNAS - extra boot scripts\n"
+            "#\n"
+            "# One script per line:  <path.py> [arguments]\n"
+            "# Absolute paths are best; relative paths are resolved from the\n"
+            "# HomeNAS folder. Lines starting with # are ignored.\n"
+            "#\n"
+            "# Example:\n"
+            "# D:\\Backups\\nightly_copy.py --target E:\\Backups\n"))
 
     port_file = CONFIG / "port.txt"
     if not port_file.exists():
@@ -217,11 +245,82 @@ def ensure_files():
         write_text(dev_file, "# Wake-on-LAN targets:  name=MAC\n")
     text = read_text(dev_file)
     host = host_name()
-    if host and (host + "=") not in text:
+    have_host = bool(host) and re.search(
+        r"(?im)^\s*" + re.escape(host) + r"\s*=", text) is not None
+    if host and not have_host:
         mac = local_mac()
         if mac:
             with open(dev_file, "a", encoding="utf-8") as f:
                 f.write(host + "=" + mac + "\n")
+
+
+# Scripts that were started with the hub are kept referenced so their log
+# handles stay open for the lifetime of the process.
+_AUTOSTART_CHILDREN = []
+
+
+def autostart_jobs():
+    """List (name, argv, cwd) for scripts in scripts/autostart_py + the list file."""
+    jobs = []
+    seen = set()
+    for path in sorted(AUTOSTART.glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        key = str(path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        jobs.append((path.stem, [str(path)], path.parent))
+    try:
+        list_text = read_text(AUTOSTART_LIST)
+    except Exception:
+        list_text = ""
+    for raw in list_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            parts = shlex.split(line, posix=(os.name != "nt"))
+        except ValueError:
+            parts = line.split()
+        if not parts:
+            continue
+        p = Path(parts[0].strip('"').strip("'"))
+        if not p.is_absolute():
+            p = (ROOT / p).resolve()
+        if not p.is_file():
+            log("autostart skipped (missing): %s" % p)
+            continue
+        key = "%s::%s" % (str(p).lower(), " ".join(parts[1:]))
+        if key in seen:
+            continue
+        seen.add(key)
+        jobs.append((p.stem, [str(p), *parts[1:]], p.parent))
+    return jobs
+
+
+def launch_autostart():
+    """Start the boot scripts once, logging each one under data/logs/."""
+    jobs = autostart_jobs()
+    if not jobs:
+        return
+    logs = DATA / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
+    for name, args, cwd in jobs:
+        safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in name) or "script"
+        try:
+            handle = open(logs / (safe + ".log"), "ab", buffering=0)
+            handle.write(("\n=== %s start: %s %s ===\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), sys.executable,
+                " ".join(args))).encode("utf-8", "replace"))
+            proc = subprocess.Popen(
+                [sys.executable] + args, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                stdout=handle, stderr=subprocess.STDOUT, creationflags=flags)
+            _AUTOSTART_CHILDREN.append((proc, handle))
+            log("autostart started %s pid=%d" % (name, proc.pid))
+        except Exception as e:
+            log("autostart failed %s: %r" % (name, e))
 
 
 def build_config():
@@ -5214,6 +5313,14 @@ def main():
 
     HUB_PORT = args.port
 
+    # Self-heal the install on every start: a fresh or updated copy must keep
+    # devices.ini (Wake targets) and the config files, otherwise paired PCs
+    # disappear from the Devices page and the Wake button is lost.
+    try:
+        ensure_files()
+    except Exception as e:
+        log("ensure_files failed: %r" % e)
+
     if args.init:
         ensure_files()
         build_config()
@@ -5231,6 +5338,12 @@ def main():
         ok, msg = restart_engine()
         print(msg)
         return 0 if ok else 1
+
+    # Boot scripts: started once with the hub, before it begins serving.
+    try:
+        launch_autostart()
+    except Exception as e:
+        log("autostart launch failed: %r" % e)
 
     try:
         httpd = Server(("0.0.0.0", args.port), Handler)
