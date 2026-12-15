@@ -10,6 +10,7 @@
 <meta name="format-detection" content="telephone=no">
 <title>HomeNAS</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -61,6 +62,7 @@
     <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M4 16v2.5A1.5 1.5 0 0 0 5.5 20H8M16 20h2.5a1.5 1.5 0 0 0 1.5-1.5V16"/><path d="M4 12h16"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></symbol>
     <symbol id="i-chev-l" viewBox="0 0 24 24"><path d="m14.5 6-6 6 6 6"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5"/><path d="m6 11 6-6 6 6"/></symbol>
   </defs>
 </svg>
 
@@ -87,6 +89,7 @@
     <span class="hud-clock" id="hudClock">--:--:--</span>
     <span class="stat-chip"><b id="cpuChip">—</b><small>CPU</small></span>
     <span class="stat-chip"><b id="ramChip">—</b><small>RAM</small></span>
+    <a class="icon-btn" id="catalogBtn" href="http://192.168.1.18:8089/" target="_blank" rel="noopener" title="Project Catalog (LAN 192.168.1.18:8089 | Tailscale 100.123.66.58:8089)" style="text-decoration:none"><svg class="i"><use href="#i-grid"/></svg></a>
     <button class="icon-btn" id="guideBtn" title="Setup guide"><svg class="i"><use href="#i-help"/></svg></button>
     <button class="icon-btn" id="themeBtn" title="Switch theme"><svg class="i"><use href="#i-moon"/></svg></button>
   </div>
@@ -134,8 +137,14 @@
           <p class="lead">Your desktop sleeps until you need it. Wake it, roam every drive, preview anything — from this PC, your phone or a tablet.</p>
           <div class="hero-actions">
             <button class="btn btn-primary" data-go="files">Browse files <svg class="i"><use href="#i-chev-r"/></svg></button>
+            <a class="btn" id="catalogHero" href="http://192.168.1.18:8089/" target="_blank" rel="noopener"><svg class="i"><use href="#i-grid"/></svg> Project Catalog</a>
             <button class="btn" id="heroWakeBtn"><svg class="i"><use href="#i-power"/></svg> <span id="heroWakeLabel">Wake</span></button>
             <a class="btn" href="/app.apk" download><svg class="i"><use href="#i-phone"/></svg> Android app</a>
+          </div>
+          <div class="catalog-ref" id="catalogRef" style="margin:0 0 12px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel);font-size:13px;line-height:1.6">
+            <b>Project Catalog</b> &mdash; your apps dashboard (runs on RYZ5000)<br>
+            LAN: <a id="catalogLan" href="http://192.168.1.18:8089/" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;word-break:break-all">http://192.168.1.18:8089/</a><br>
+            External (via Tailscale): <a id="catalogExt" href="http://100.123.66.58:8089/" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;word-break:break-all">http://100.123.66.58:8089/</a>
           </div>
           <p class="fine" id="engineLine">Checking the file engine…</p>
         </div>
@@ -197,6 +206,7 @@
             <b>HomeNAS Phone</b>
             <span class="fine">APK · no Play Store</span>
             <a class="btn btn-primary small" href="/app.apk">Download APK</a>
+            <button class="btn small" id="installPwaBtn" hidden title="Install HomeNAS from this browser — then share photos straight into it">Install app</button>
           </div>
         </article>
       </div>
@@ -229,7 +239,6 @@
       <div class="view-head">
         <div>
           <h2 class="view-title">Files</h2>
-          <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
         </div>
         <div class="head-tools">
           <label class="search-box"><svg class="i"><use href="#i-search"/></svg><input id="searchInput" placeholder="Search this folder" autocomplete="off"></label>
@@ -246,11 +255,27 @@
         </div>
       </div>
 
+      <div class="fm-bar" id="fmBar">
+        <div class="fm-nav">
+          <button class="icon-btn" id="navBackBtn" title="Back" disabled><svg class="i"><use href="#i-chev-l"/></svg></button>
+          <button class="icon-btn" id="navFwdBtn" title="Forward" disabled><svg class="i"><use href="#i-chev-r"/></svg></button>
+          <button class="icon-btn" id="navUpBtn" title="Up one folder" disabled><svg class="i"><use href="#i-arrow-up"/></svg></button>
+          <button class="icon-btn" id="navRefreshBtn" title="Refresh this folder"><svg class="i"><use href="#i-refresh"/></svg></button>
+        </div>
+        <nav class="crumbs fm-crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+        <button class="icon-btn fm-edit" id="pathEditBtn" title="Type a path"><svg class="i"><use href="#i-pencil"/></svg></button>
+        <form class="fm-path-form" id="pathForm" hidden>
+          <input id="pathInput" placeholder="Type a folder path and press Enter" autocomplete="off" spellcheck="false">
+          <button class="btn btn-primary small" type="submit">Go</button>
+          <button class="icon-btn" id="pathCancelBtn" type="button" title="Cancel"><svg class="i"><use href="#i-x"/></svg></button>
+        </form>
+      </div>
       <div class="file-actions">
         <select id="fileRootSel" class="select file-root-sel" title="Shared drive"></select>
         <label class="btn btn-primary small"><svg class="i"><use href="#i-upload"/></svg> Upload files<input type="file" id="uploadInput" multiple hidden></label>
         <label class="btn small"><svg class="i"><use href="#i-folder"/></svg> Upload folder<input type="file" id="uploadDir" webkitdirectory hidden></label>
         <button class="btn small" id="newFolderBtn"><svg class="i"><use href="#i-plus"/></svg> New folder</button>
+        <button class="btn small" id="selectAllBtn" title="Select all items shown"><svg class="i"><use href="#i-list"/></svg> Select all</button>
         <span class="fine" id="fileMeta"></span>
         <div class="upload-status" id="uploadStatus" hidden>
           <div class="upload-bar"><i id="uploadBar"></i></div>
@@ -262,6 +287,7 @@
         <b id="selCount">0 selected</b>
         <button class="btn small" id="selViewBtn" hidden>View</button>
         <button class="btn small" id="selRenameBtn" hidden>Rename</button>
+        <button class="btn small" id="selZipBtn"><svg class="i"><use href="#i-archive"/></svg> Zip</button>
         <button class="btn small" id="selAllBtn">Select all</button>
         <button class="btn small" id="selCopyBtn"><svg class="i"><use href="#i-copy"/></svg> Copy</button>
         <button class="btn small" id="selMoveBtn"><svg class="i"><use href="#i-move"/></svg> Move</button>
@@ -269,7 +295,7 @@
         <button class="icon-btn small" id="selClearBtn" title="Clear selection"><svg class="i"><use href="#i-x"/></svg></button>
       </div>
 
-      <p class="hint">Click a folder to open it · click a file to preview · tick boxes for bulk actions · right-click for the full menu (view, rename, copy, move, delete).</p>
+      <p class="hint">Use Alt+← → ↑, Backspace, or the crumbs to move around · Ctrl+L or the pencil to type a path · tick boxes and Zip · right-click for the full menu.</p>
 
       <div id="fileList" class="file-table"></div>
       <div id="fileGrid" class="file-grid" hidden></div>
@@ -462,6 +488,15 @@
         </div>
         <p class="fine" id="lanHint">Finds PCs, phones, printers and routers by ping + ARP, then checks common service ports. Nothing is changed on the network.</p>
         <div id="lanList" class="lan-list"><p class="fine">Press “Scan network” to see every active device.</p></div>
+      </article>
+
+      <article class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <h2><svg class="i"><use href="#i-cloud"/></svg> Remote access — Tailscale</h2>
+          <button class="btn small" id="tsRefreshBtn"><svg class="i"><use href="#i-refresh"/></svg> Check again</button>
+        </div>
+        <p class="fine">Free for a household. Install Tailscale on this PC and your phone, and HomeNAS opens from anywhere — no router ports, tailnet-only.</p>
+        <div id="tailscaleBox"><p class="fine">Checking Tailscale…</p></div>
       </article>
 
       <article class="card" style="margin-bottom:16px">
@@ -902,5 +937,16 @@
 
 <script src="/vendor/qrcode.js"></script>
 <script src="/app.js"></script>
+<script>
+(function () {
+  var h = location.hostname || "192.168.1.18";
+  if (h === "127.0.0.1" || h === "localhost" || h === "::1") h = "192.168.1.18";
+  var url = location.protocol + "//" + h + ":8089/";
+  ["catalogBtn", "catalogHero"].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) el.href = url;
+  });
+})();
+</script>
 </body>
 </html>

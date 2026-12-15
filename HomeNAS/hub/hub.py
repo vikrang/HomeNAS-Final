@@ -612,6 +612,85 @@ def primary_ip():
     return ips[0] if ips else "127.0.0.1"
 
 
+# ---------------------------------------------------------------- tailscale
+
+_ts_cache = {"ts": 0.0, "data": None}
+_ts_lock = threading.Lock()
+TS_DOWNLOAD = "https://tailscale.com/download"
+
+
+def _tailscale_exe():
+    if IS_WIN:
+        cands = []
+        for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            base = os.environ.get(env)
+            if base:
+                cands.append(Path(base) / "Tailscale" / "tailscale.exe")
+        for c in cands:
+            try:
+                if c.is_file():
+                    return str(c)
+            except Exception:
+                pass
+        return ""
+    return shutil.which("tailscale") or ""
+
+
+def _tailscale_ip_from_nics():
+    try:
+        cgnat = ipaddress.ip_network("100.64.0.0/10")
+        for ip in local_ips():
+            try:
+                if ipaddress.ip_address(ip) in cgnat:
+                    return ip
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return ""
+
+
+def tailscale_status(force=False):
+    with _ts_lock:
+        if not force and _ts_cache["data"] is not None and time.time() - _ts_cache["ts"] < 20:
+            return _ts_cache["data"]
+    exe = _tailscale_exe()
+    out = {
+        "ok": True, "installed": bool(exe), "running": False, "backend": "",
+        "ip": "", "dns": "", "host": "", "online": False, "version": "",
+        "installUrl": TS_DOWNLOAD, "url": "", "checked": int(time.time()),
+    }
+    if exe:
+        try:
+            p = subprocess.run(
+                [exe, "status", "--json"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=6,
+                creationflags=0x08000000 if IS_WIN else 0,
+            )
+            raw = p.stdout.decode("utf-8", "replace").strip()
+            data = json.loads(raw) if raw.startswith("{") else {}
+            out["backend"] = str(data.get("BackendState") or "")
+            out["running"] = out["backend"] == "Running"
+            me = data.get("Self") or {}
+            ips = me.get("TailscaleIPs") or []
+            out["ip"] = next((str(x) for x in ips if str(x).startswith("100.")), "")
+            out["dns"] = str(me.get("DNSName") or "").rstrip(".")
+            out["host"] = str(me.get("HostName") or "")
+            out["online"] = bool(me.get("Online"))
+            out["version"] = str(data.get("Version") or "")
+        except Exception as e:
+            out["error"] = str(e) or "tailscale status failed"
+    if not out["ip"]:
+        out["ip"] = _tailscale_ip_from_nics()
+    if out["ip"]:
+        out["running"] = True
+        out["url"] = "http://%s:%d/" % (out["ip"], HUB_PORT)
+    with _ts_lock:
+        _ts_cache["ts"] = time.time()
+        _ts_cache["data"] = out
+    return out
+
+
 def list_disks():
     disks = []
     if IS_WIN:
@@ -906,6 +985,97 @@ def unique_target(folder, name):
         candidate = os.path.join(folder, "%s (%d)%s" % (base, n, ext))
         n += 1
     return candidate
+
+
+def fs_zip(paths, name=""):
+    """Zip the selected files/folders into a new archive beside them."""
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("no items selected")
+    sources = read_sources()
+    chosen, skipped = [], []
+    for raw in paths[:300]:
+        real = inside_roots(str(raw or ""))
+        if not real or not os.path.exists(real):
+            skipped.append("%s: not found" % (os.path.basename(str(raw or "")) or raw))
+            continue
+        real = real.rstrip("\\/")
+        if any(same_path(real, s["path"]) for s in sources):
+            skipped.append("%s: this is a shared drive" % (os.path.basename(real) or real))
+            continue
+        chosen.append(real)
+    if not chosen:
+        raise ValueError(skipped[0] if skipped else "no items selected")
+    parent = os.path.dirname(chosen[0])
+    if not inside_roots(parent) or not os.path.isdir(parent):
+        raise ValueError("cannot write a zip here")
+    label = os.path.basename(parent.rstrip("\\/")) or "selected"
+    if len(chosen) == 1:
+        one = os.path.basename(chosen[0])
+        label = one if os.path.isdir(chosen[0]) else (os.path.splitext(one)[0] or one)
+    if name:
+        name = safe_name(name)
+        if not name.lower().endswith(".zip"):
+            name += ".zip"
+    else:
+        name = (safe_name(label) if label else "selected") + ".zip"
+    fd, tmp = tempfile.mkstemp(prefix=".homenas-zip-", suffix=".tmp", dir=parent)
+    os.close(fd)
+    added = 0
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+            for real in chosen:
+                if os.path.isdir(real):
+                    base_dir = os.path.dirname(real)
+                    for dirpath, dirnames, filenames in os.walk(real):
+                        dirnames.sort()
+                        filenames.sort()
+                        rel_dir = os.path.relpath(dirpath, base_dir).replace(os.sep, "/")
+                        if not dirnames and not filenames:
+                            z.writestr(rel_dir.rstrip("/") + "/", b"")
+                        for fn in filenames:
+                            full = os.path.join(dirpath, fn)
+                            arc = os.path.relpath(full, base_dir).replace(os.sep, "/")
+                            try:
+                                z.write(full, arc)
+                                added += 1
+                            except OSError:
+                                skipped.append("%s: could not be read" % fn)
+                else:
+                    try:
+                        z.write(real, os.path.basename(real))
+                        added += 1
+                    except OSError:
+                        skipped.append("%s: could not be read" % os.path.basename(real))
+        if added == 0 and not skipped:
+            raise ValueError("nothing to zip")
+        target = unique_target(parent, name)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    entry = fs_entry(target)
+    return {"ok": True, "entry": entry, "path": entry["path"], "name": entry["name"],
+            "count": added, "skipped": skipped}
+
+
+def peer_zip(host, paths, name=""):
+    if _peer_is_self(host):
+        return fs_zip(paths, name)
+    body = json.dumps({"paths": paths if isinstance(paths, list) else [],
+                       "name": name or ""}).encode("utf-8")
+    req = urllib.request.Request(_peer_base(host) + "/api/fs/zip", data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            raise
 
 
 def transfer_entries(paths, dest, move=False):
@@ -2105,7 +2275,32 @@ def update_check(force=False):
 
 _printer_cache = {"ts": 0.0, "data": None}
 _printer_lock = threading.Lock()
+PRINTERS_FILE = ROOT / "data" / "printers.json"
 IPP_STATE = {3: "idle", 4: "printing", 5: "stopped"}
+
+
+def _printer_key(entry):
+    mac = re.sub(r"[^0-9A-Fa-f]", "", str(entry.get("mac") or "")).upper()
+    return mac or ("ip:" + str(entry.get("ip") or ""))
+
+
+def printer_memory_load():
+    try:
+        data = json.loads(PRINTERS_FILE.read_text(encoding="utf-8"))
+        rows = data.get("printers") if isinstance(data, dict) else data
+        return [r for r in (rows or []) if isinstance(r, dict) and r.get("ip")]
+    except Exception:
+        return []
+
+
+def printer_memory_save(rows):
+    try:
+        PRINTERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PRINTERS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"printers": rows}, indent=1), encoding="utf-8")
+        tmp.replace(PRINTERS_FILE)
+    except Exception:
+        pass
 IPP_TAGS = set([0x21, 0x23])
 
 
@@ -2180,6 +2375,23 @@ def discover_printers(force=False):
             "ipp": bool(info), "raw": 9100 in ports,
             "web": "http://%s/" % h["ip"],
         })
+    memory = {_printer_key(r): r for r in printer_memory_load()}
+    now = int(time.time())
+    live_count = len(out)
+    for p in out:
+        p["lastSeen"] = now
+        p["asleep"] = False
+        memory[_printer_key(p)] = p
+    seen = {_printer_key(p) for p in out}
+    for key, remembered in list(memory.items()):
+        if key in seen:
+            continue
+        stale = dict(remembered)
+        stale["asleep"] = True
+        stale["state"] = "asleep"
+        out.append(stale)
+    if live_count:
+        printer_memory_save(list(memory.values()))
     data = {"printers": out, "scanned": int(time.time())}
     with _printer_lock:
         _printer_cache["ts"] = time.time()
@@ -3465,6 +3677,60 @@ def camera_public(cam):
     return pub
 
 
+CAMERAS_BAK = DATA / "cameras.bak.json"
+
+
+def _lan_client(ip):
+    """True for LAN / Tailscale / loopback callers (never open to the internet)."""
+    try:
+        addr = ipaddress.ip_address(str(ip or "").split("%")[0])
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
+def cameras_updated():
+    try:
+        return int(CAMERAS_FILE.stat().st_mtime * 1000)
+    except OSError:
+        return 0
+
+
+def cameras_sync_export():
+    return {"ok": True, "updated": cameras_updated(), "cameras": cameras_load()}
+
+
+def cameras_sync_import(cams_in, updated):
+    """Replace the camera list with another hub's copy (used by camera_sync.py)."""
+    if not isinstance(cams_in, list) or len(cams_in) > 64:
+        raise ValueError("cameras list expected")
+    cams = []
+    for idx, item in enumerate(cams_in):
+        cam = camera_norm(item, idx)
+        if cam:
+            cams.append(cam)
+    old_ids = set(c["id"] for c in cameras_load())
+    if CAMERAS_FILE.is_file():
+        try:
+            shutil.copy2(CAMERAS_FILE, CAMERAS_BAK)
+        except OSError:
+            pass
+    cameras_save(cams)
+    try:
+        ts = min(float(updated or 0) / 1000.0, time.time())
+        if ts > 0:
+            os.utime(CAMERAS_FILE, (ts, ts))
+    except (OSError, TypeError, ValueError):
+        pass
+    for gone in old_ids - set(c["id"] for c in cams):
+        try:
+            cam_hd_stop(gone)
+        except Exception:
+            pass
+    return {"ok": True, "updated": cameras_updated(),
+            "cameras": [camera_public(c) for c in cams]}
+
+
 def camera_opener(cam):
     base = "http://%s:%d/" % (cam["host"], cam["port"])
     mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
@@ -4651,6 +4917,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._file(WEB / "app.js", "application/javascript; charset=utf-8")
             elif path == "/favicon.svg":
                 self._file(WEB / "favicon.svg", "image/svg+xml")
+            elif path == "/sw.js":
+                self._file(WEB / "sw.js", "application/javascript; charset=utf-8")
+            elif path == "/icon-192.png":
+                self._file(WEB / "icon-192.png", "image/png")
+            elif path == "/icon-512.png":
+                self._file(WEB / "icon-512.png", "image/png")
             elif path in ("/guide", "/guide.html"):
                 self._file(ROOT / "START-HERE.html", "text/html; charset=utf-8")
             elif path == "/app.apk":
@@ -4696,6 +4968,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(dlna_status())
             elif path == "/api/lan/scan":
                 self._json(lan_scan(force=(self._query().get("force") or ["0"])[0] == "1"))
+            elif path == "/api/tailscale":
+                self._json(tailscale_status(force=(self._query().get("force") or ["0"])[0] == "1"))
             elif path == "/api/phones":
                 self._json({"ok": True, "phones": phones_public()})
             elif path == "/api/phone/list":
@@ -4806,6 +5080,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/cameras":
                 cams = cameras_load()
                 self._json({"ok": True, "cameras": [camera_public(c) for c in cams]})
+            elif path == "/api/cameras/sync":
+                if not _lan_client(self.client_address[0]):
+                    self._json({"ok": False, "error": "LAN only"}, 403)
+                else:
+                    self._json(cameras_sync_export())
             elif path == "/api/cameras/snapshot":
                 self._camera_snapshot()
             elif path == "/api/cameras/hd":
@@ -4999,6 +5278,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         data = self._body()
         try:
+            if path == "/api/fs/zip":
+                try:
+                    self._json(fs_zip(data.get("paths"), str(data.get("name") or "")))
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    log("zip failed: %r" % e)
+                    self._json({"ok": False, "error": "zip failed: %s" % e}, 500)
+                return
+            if path == "/api/peer/zip":
+                try:
+                    r = peer_zip(str(data.get("host") or "").strip(), data.get("paths"),
+                                 str(data.get("name") or ""))
+                    self._json(r, 200 if r.get("ok", True) else 400)
+                except ValueError as e:
+                    self._json({"ok": False, "error": str(e)}, 400)
+                except Exception as e:
+                    log("peer zip failed: %r" % e)
+                    self._json({"ok": False, "error": "zip failed: %s" % e}, 500)
+                return
             if path == "/api/fs/mkdir":
                 folder = inside_roots(str(data.get("path") or ""))
                 if not folder or not os.path.isdir(folder):
@@ -5049,6 +5348,15 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = dlna_set(enabled=data.get("enabled"), name=data.get("name"))
                 _lan_cache["ts"] = 0
                 self._json({"ok": True, **dlna_status(), "saved": cfg})
+            elif path == "/api/cameras/sync":
+                if not _lan_client(self.client_address[0]):
+                    self._json({"ok": False, "error": "LAN only"}, 403)
+                else:
+                    try:
+                        self._json(cameras_sync_import(data.get("cameras"),
+                                                       data.get("updated")))
+                    except ValueError as e:
+                        self._json({"ok": False, "error": str(e)}, 400)
             elif path == "/api/cameras/save":
                 raw = data.get("camera") if isinstance(data.get("camera"), dict) else data
                 cam_id = str(raw.get("id") or "").strip()

@@ -22,6 +22,7 @@ const state = {
   player: { items: [], idx: -1, timer: null, query: "" },
   lan: null,
   lanBusy: false,
+  tailscale: null,
   printers: null,
   printersBusy: false,
   sysinfo: null,
@@ -34,6 +35,8 @@ const state = {
   cloudLoading: false,
   pair: null,
   selected: new Set(),
+  parent: "",
+  hist: { stack: [], idx: -1, jump: false },
   dest: null,
   peer: { from: "", to: "", fromPath: "", toPath: "", items: [], sel: new Map(), busy: false,
           dlg: { side: "", host: "", path: "", atRoots: true, parent: null, entries: [] } },
@@ -545,6 +548,8 @@ function setView(name, push = true) {
     renderLan();
     const stale = !state.lan || (Date.now() / 1000 - (state.lan.scanned || 0) > 60);
     if (stale && !state.lanBusy) scanLan();
+    if (!state.printers && !state.printersBusy) loadPrinters();
+    if (!state.tailscale) loadTailscale();
   }
   if (name === "cameras") {
     renderCameras();
@@ -592,6 +597,7 @@ async function openPath(path, name = "", host = "") {
   if (ph) return openPhonePath(ph, name);
   state.phone = null;
   state.remote = null;
+  ensureLocalRail();
   const dead = deadSource(path);
   if (dead) {
     toast(`${dead.name} is not connected — plug the drive in, then reopen.`, true);
@@ -604,6 +610,7 @@ async function openPath(path, name = "", host = "") {
     state.root = data.root;
     state.rootName = data.rootName || name || data.root;
     state.entries = data.entries || [];
+    state.parent = data.parent || "";
     state.selected.clear();
     updateSelBar();
     state.search = "";
@@ -614,6 +621,7 @@ async function openPath(path, name = "", host = "") {
     if ($("#fileRootSel")) $("#fileRootSel").value = state.root;
     setView("files", false);
     history.replaceState(null, "", "#files");
+    recordHistory({ path: state.path, host: "", name: state.rootName });
     renderFiles();
   } catch (e) {
     toast(e.message, true);
@@ -634,10 +642,13 @@ async function openPhonePath(ph, name = "") {
     const d = await api(`/api/phone/list?ip=${enc(ph.ip)}&root=${enc(ph.root)}&path=${enc(ph.rel)}`);
     const base = `phone://${ph.ip}/${ph.root}`;
     state.remote = null;
+    ensureLocalRail();
     state.phone = { ip: ph.ip, root: ph.root, rel: ph.rel };
     state.path = base + (ph.rel ? "/" + ph.rel : "");
     state.root = base;
     state.rootName = name || `Phone ${ph.ip}`;
+    const relParent = ph.rel ? ph.rel.split("/").slice(0, -1).join("/") : "";
+    state.parent = ph.rel ? (relParent ? base + "/" + relParent : base) : "";
     state.entries = (d.entries || []).map(e => ({ ...e, path: base + "/" + e.path }));
     state.selected.clear();
     updateSelBar();
@@ -645,6 +656,7 @@ async function openPhonePath(ph, name = "") {
     $("#searchInput").value = "";
     setView("files", false);
     history.replaceState(null, "", "#files");
+    recordHistory({ path: state.path, host: "", name: state.rootName });
     renderFiles();
     toast("Phone storage · open files here, or send new ones to this folder.");
   } catch (e) {
@@ -661,16 +673,28 @@ async function openPeerPath(host, path, name = "") {
     const label = state.rail && state.rail.sel !== "local" && state.rail.name ? state.rail.name : host;
     state.phone = null;
     state.remote = { host, name: label };
+    if (state.rail && state.rail.sel === "local") {
+      const dev = ((state.status && state.status.devices) || []).find(d => d.ip === host || d.name === host);
+      const mname = (dev && dev.name) || label || host;
+      state.rail = { sel: mname, host, name: mname, roots: null, busy: true, error: "" };
+      if (state.status) {
+        renderMachines(state.status);
+        renderRailDrives(state.status);
+      }
+      loadRailRoots();
+    }
     state.path = data.path;
     state.root = data.root;
     state.rootName = label + " · " + (data.rootName || name || data.root);
     state.entries = data.entries || [];
+    state.parent = data.parent || "";
     state.selected.clear();
     updateSelBar();
     state.search = "";
     $("#searchInput").value = "";
     setView("files", false);
     history.replaceState(null, "", "#files");
+    recordHistory({ path: state.path, host: state.remote ? state.remote.host : "", name: state.rootName });
     renderFiles();
     toast(`Browsing ${label} — read-only here. Use Twin to copy files between PCs.`);
   } catch (e) {
@@ -683,6 +707,104 @@ async function openPeerPath(host, path, name = "") {
 function navTo(path) {
   if (state.remote) return openPeerPath(state.remote.host, path);
   return openPath(path);
+}
+
+function ensureLocalRail() {
+  if (!state.rail || state.rail.sel === "local") return;
+  const st = state.status || {};
+  state.rail = { sel: "local", host: "", name: st.host || "This PC", roots: null, busy: false, error: "" };
+  if (state.status) {
+    renderMachines(st);
+    renderRailDrives(st);
+  }
+}
+
+function closePathEditor() {
+  const form = $("#pathForm");
+  if (form) form.hidden = true;
+  const crumbs = $("#crumbs");
+  if (crumbs) crumbs.hidden = false;
+  const pe = $("#pathEditBtn");
+  if (pe) pe.hidden = false;
+}
+
+function openPathEditor() {
+  const form = $("#pathForm");
+  const input = $("#pathInput");
+  if (!form || !input) return;
+  input.value = state.path || "";
+  form.hidden = false;
+  const crumbs = $("#crumbs");
+  if (crumbs) crumbs.hidden = true;
+  const pe = $("#pathEditBtn");
+  if (pe) pe.hidden = true;
+  input.focus();
+  input.select();
+}
+
+function recordHistory(loc) {
+  closePathEditor();
+  const h = state.hist;
+  if (h.jump) { h.jump = false; updateNavButtons(); return; }
+  const cur = h.stack[h.idx];
+  if (cur && norm(cur.path) === norm(loc.path) && (cur.host || "") === (loc.host || "")) {
+    updateNavButtons();
+    return;
+  }
+  h.stack = h.stack.slice(0, h.idx + 1);
+  h.stack.push(loc);
+  if (h.stack.length > 100) h.stack.shift();
+  h.idx = h.stack.length - 1;
+  updateNavButtons();
+}
+
+function updateNavButtons() {
+  const h = state.hist;
+  const back = $("#navBackBtn"), fwd = $("#navFwdBtn"), up = $("#navUpBtn");
+  if (back) back.disabled = h.idx <= 0;
+  if (fwd) fwd.disabled = h.idx < 0 || h.idx >= h.stack.length - 1;
+  if (up) up.disabled = !state.parent;
+}
+
+async function openHistory(delta) {
+  const h = state.hist;
+  const ni = h.idx + delta;
+  if (ni < 0 || ni >= h.stack.length) return;
+  const loc = h.stack[ni];
+  h.idx = ni;
+  h.jump = true;
+  try {
+    if (loc.host && !isSelfHost(loc.host)) await openPeerPath(loc.host, loc.path, loc.name || "");
+    else if (phonePart(loc.path)) await openPhonePath(phonePart(loc.path), loc.name || "");
+    else await openPath(loc.path, loc.name || "");
+  } finally {
+    h.jump = false;
+    updateNavButtons();
+  }
+}
+
+function goUp() {
+  if (!state.parent) return;
+  navTo(state.parent);
+}
+
+async function refreshFiles(keepSearch = true) {
+  if (state.loading) return;
+  const q = keepSearch ? state.search : "";
+  if (state.remote) await openPeerPath(state.remote.host, state.path, "");
+  else await openPath(state.path);
+  if (q) {
+    state.search = q;
+    const si = $("#searchInput");
+    if (si) si.value = q;
+    renderFiles();
+  }
+}
+
+async function goToTypedPath(raw) {
+  const p = String(raw || "").trim().replace(/^"|"$/g, "");
+  if (!p) return;
+  await navTo(p);
 }
 
 function viewUrl(path, inline = true) {
@@ -736,12 +858,12 @@ function renderFiles() {
 
   if (state.layout === "list") {
     $("#fileList").innerHTML = `
-      <div class="ft-head"><label class="ft-check">${remote ? "" : `<input type="checkbox" id="selAll" title="Select all in this folder">`}</label><span>Name</span><span>Size</span><span>Modified</span><span></span></div>` +
+      <div class="ft-head"><label class="ft-check"><input type="checkbox" id="selAll" title="Select all in this folder"></label><span>Name</span><span>Size</span><span>Modified</span><span></span></div>` +
       rows.map(e => {
         const k = kindOf(e);
         const sel = state.selected.has(e.path);
         return `<div class="ft-row ${sel ? "is-selected" : ""}" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-name="${esc(e.name)}">
-          <label class="ft-check">${remote ? "" : `<input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}>`}</label>
+          <label class="ft-check"><input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}></label>
           <div class="ft-name">
             <span class="f-ico ${k}">${svg(ICON[k])}</span>
             <button data-open="${esc(e.path)}" data-kind="${e.dir ? "dir" : "file"}">${esc(e.name)}</button>
@@ -763,7 +885,7 @@ function renderFiles() {
         ? `<img src="${viewUrl(e.path)}" alt="" loading="lazy">`
         : svg(ICON[k]);
       return `<div class="f-tile ${sel ? "is-selected" : ""}" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-name="${esc(e.name)}">
-        <label class="ft-check t-select">${remote ? "" : `<input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}>`}</label>
+        <label class="ft-check t-select"><input type="checkbox" data-select="${esc(e.path)}" title="Select"${sel ? " checked" : ""}></label>
         <div class="thumb${k === "img" ? "" : " f-ico " + k}">${thumb}</div>
         <button class="t-name" data-open="${esc(e.path)}" data-kind="${e.dir ? "dir" : "file"}">${esc(e.name)}</button>
         <span class="t-meta">${e.dir ? "Folder" : fmtBytes(e.size)} · ${fmtDate(e.mtime)}</span>
@@ -776,6 +898,7 @@ function renderFiles() {
     }).join("");
   }
   syncSelAll();
+  updateSelectAllBtn();
 }
 
 function selectedEntries() {
@@ -786,12 +909,32 @@ function updateSelBar() {
   const n = state.selected.size;
   const bar = $("#selBar");
   if (!bar) return;
-  bar.hidden = n === 0 || !!state.remote;
+  const remote = !!state.remote;
+  const phone = !!state.phone;
+  bar.hidden = n === 0;
   $("#selCount").textContent = n + " selected";
   const one = n === 1 ? selectedEntries()[0] : null;
   $("#selViewBtn").hidden = !one;
   $("#selViewBtn").textContent = one && one.dir ? "Open" : "View";
-  $("#selRenameBtn").hidden = !one;
+  $("#selRenameBtn").hidden = !one || remote || phone;
+  ["#selCopyBtn", "#selMoveBtn", "#selDeleteBtn"].forEach(s => { const b = $(s); if (b) b.hidden = remote; });
+  const zip = $("#selZipBtn");
+  if (zip) {
+    zip.hidden = phone;
+    zip.innerHTML = svg("archive") + (remote ? " Zip & download" : " Zip");
+  }
+  updateSelectAllBtn();
+  updateNavButtons();
+}
+
+function updateSelectAllBtn() {
+  const btn = $("#selectAllBtn");
+  if (!btn) return;
+  const vis = visibleEntries();
+  const allOn = vis.length > 0 && vis.every(e => state.selected.has(e.path));
+  btn.disabled = vis.length === 0;
+  btn.innerHTML = svg(allOn ? "x" : "list") + (allOn ? " Clear selection" : " Select all");
+  btn.title = allOn ? "Clear the selection" : "Select all items shown";
 }
 
 function viewSelected() {
@@ -903,6 +1046,45 @@ async function runTransfer() {
   finally { btn.disabled = false; }
 }
 
+async function zipSelected() {
+  if (phoneReadonly()) return;
+  const paths = Array.from(state.selected);
+  if (!paths.length) return;
+  const btn = $("#selZipBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Zipping…"; }
+  let msg = "", bad = false;
+  try {
+    if (state.remote) {
+      const host = state.remote.host;
+      const pc = state.remote.name || host;
+      const r = await api("/api/peer/zip", { host, paths });
+      const skipped = (r.skipped || []).length;
+      msg = `Zipped ${r.name || "archive"} on ${pc}` + (r.count ? ` · ${r.count} file${r.count === 1 ? "" : "s"}` : "") + (skipped ? ` · ${skipped} skipped` : "");
+      bad = skipped > 0;
+      const a = document.createElement("a");
+      a.href = twinFileUrl(host, r.path, false);
+      a.download = r.name || "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } else {
+      const r = await api("/api/fs/zip", { paths });
+      const size = r.entry && r.entry.size ? " · " + fmtBytes(r.entry.size) : "";
+      const skipped = (r.skipped || []).length;
+      msg = `Created ${r.name || "zip"}${size}` + (skipped ? ` · ${skipped} skipped` : "");
+      bad = skipped > 0;
+    }
+    state.selected.clear();
+    await refreshFiles(true);
+    toast(msg, bad);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+    updateSelBar();
+  }
+}
+
 function closeCtx() {
   const m = $("#ctxMenu");
   if (m) m.hidden = true;
@@ -916,16 +1098,19 @@ function openCtx(x, y) {
   const items = [];
   if (one) {
     items.push(`<button class="ctx-item" data-ctx="view">${svg(one.dir ? "folder" : "file")} ${one.dir ? "Open folder" : "View"}</button>`);
-    if (!state.phone) items.push(`<button class="ctx-item" data-ctx="rename">${svg("pencil")} Rename</button>`);
+    if (!state.phone && !state.remote) items.push(`<button class="ctx-item" data-ctx="rename">${svg("pencil")} Rename</button>`);
     if (!one.dir) {
-      items.push(`<a class="ctx-item" href="${fileUrl(one.path, false)}" download>${svg("download")} Download</a>`);
+      items.push(`<a class="ctx-item" href="${viewUrl(one.path, false)}" download>${svg("download")} Download</a>`);
     }
     items.push(`<div class="ctx-sep"></div>`);
   }
   if (sel.length && !state.phone) {
-    items.push(`<button class="ctx-item" data-ctx="copy">${svg("copy")} Copy${many}</button>`);
-    items.push(`<button class="ctx-item" data-ctx="move">${svg("move")} Move${many}</button>`);
-    items.push(`<button class="ctx-item danger" data-ctx="delete">${svg("trash")} Delete${many}</button>`);
+    items.push(`<button class="ctx-item" data-ctx="zip">${svg("archive")} ${state.remote ? "Zip & download" : "Zip selected"}${many}</button>`);
+    if (!state.remote) {
+      items.push(`<button class="ctx-item" data-ctx="copy">${svg("copy")} Copy${many}</button>`);
+      items.push(`<button class="ctx-item" data-ctx="move">${svg("move")} Move${many}</button>`);
+      items.push(`<button class="ctx-item danger" data-ctx="delete">${svg("trash")} Delete${many}</button>`);
+    }
   } else if (!sel.length) {
     if (!state.phone) items.push(`<button class="ctx-item" data-ctx="newfolder">${svg("plus")} New folder</button>`);
     items.push(`<button class="ctx-item" data-ctx="selectall">${svg("list")} Select all</button>`);
@@ -1758,18 +1943,76 @@ function renderLan() {
   if (state.status) renderDevices(state.status);
 }
 
+/* ---------------------------------------------------------------- tailscale */
+async function loadTailscale(force = false) {
+  const box = $("#tailscaleBox");
+  if (!box) return;
+  if (force) box.innerHTML = `<p class="fine">Checking Tailscale…</p>`;
+  try {
+    state.tailscale = await api("/api/tailscale" + (force ? "?force=1" : ""));
+    renderTailscale();
+  } catch (e) {
+    box.innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
+  }
+}
+
+function renderTailscale() {
+  const box = $("#tailscaleBox");
+  if (!box) return;
+  const t = state.tailscale || {};
+  const getBtn = `<a class="btn btn-primary small" href="${esc(t.installUrl || "https://tailscale.com/download")}" target="_blank" rel="noopener">Get Tailscale</a>`;
+  if (!t.installed && !t.ip) {
+    box.innerHTML = `<div class="mini-actions">
+        ${getBtn}
+        <span class="fine">Install on this PC, sign in, then install the Tailscale app on your phone.</span>
+      </div>`;
+    return;
+  }
+  if (!t.running || !t.ip) {
+    const why = t.backend === "NeedsLogin"
+      ? "Tailscale is installed but needs you to sign in."
+      : t.backend === "Stopped" || t.backend === ""
+        ? "Tailscale is installed but not connected."
+        : `Tailscale state: ${esc(t.backend || "unknown")}.`;
+    box.innerHTML = `<p class="fine">${why} Open Tailscale on this PC, sign in, then press Check again.</p>
+      <div class="mini-actions">
+        <a class="btn small" href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Tailscale admin</a>
+        <button class="btn small" data-ts-refresh>Check again</button>
+      </div>`;
+    return;
+  }
+  box.innerHTML = `<div class="dev-top" style="margin-bottom:8px">
+      <span class="dev-name"><svg class="i"><use href="#i-cloud"/></svg><b>Connected</b></span>
+      <span class="state on">tailnet</span>
+    </div>
+    <div class="ts-addr">${esc(t.url)}</div>
+    ${t.dns ? `<span class="dev-meta">MagicDNS · <span>${esc(t.dns)}</span></span>` : ""}
+    ${t.host || t.version ? `<p class="fine" style="margin-top:6px">${esc(t.host || "this PC")}${t.version ? " · Tailscale " + esc(t.version) : ""}</p>` : ""}
+    <div class="mini-actions" style="margin-top:10px">
+      <button class="btn btn-primary small" data-ts-copy>Copy link</button>
+      <a class="btn small" href="${esc(t.url)}" target="_blank" rel="noopener">Open</a>
+      <a class="btn small" href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Admin</a>
+      <button class="btn small" data-ts-refresh>Check again</button>
+    </div>
+    <div class="qr-frame" id="tsQr" style="width:150px;height:150px;margin-top:12px"><span class="fine">Generating QR…</span></div>
+    <p class="fine">Install the Tailscale app on your phone and sign in to the same tailnet — this link then works on mobile data.</p>`;
+  drawQrInto("#tsQr", t.url);
+}
+
 /* ---------------------------------------------------------------- printers */
 async function loadPrinters(force = false) {
   if (state.printersBusy) return;
   state.printersBusy = true;
   const btn = $("#printerScanBtn");
+  const box = $("#printerCards");
   if (btn) btn.disabled = true;
-  $("#printerCards").innerHTML = `<p class="fine">Looking for network printers…</p>`;
+  if (box) box.innerHTML = `<p class="fine">Looking for network printers…</p>`;
   try {
     state.printers = await api("/api/printers" + (force ? "?force=1" : ""));
-    renderPrinters();
+    if (state.view === "devices" && state.status) renderDevices(state.status);
+    else renderPrinters();
   } catch (e) {
-    $("#printerCards").innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
+    if (box) box.innerHTML = `<p class="fine error">${esc(e.message)}</p>`;
     toast(e.message, true);
   } finally {
     state.printersBusy = false;
@@ -1790,10 +2033,13 @@ function renderPrinters() {
     <article class="dev-card">
       <div class="dev-top">
         <span class="dev-name">${svg("printer")}<b>${esc(p.model || p.name)}</b></span>
-        <span class="state ${p.state === "idle" || p.state === "ready" ? "on" : "off"}">${esc(p.state)}</span>
+        <span class="state ${p.asleep ? "off" : (p.state === "idle" || p.state === "ready" ? "on" : "off")}">${esc(p.asleep ? "Asleep" : p.state)}</span>
       </div>
       <span class="dev-meta">${esc(p.ip)}${p.mac ? " · " + esc(p.mac) : ""}${p.ipp ? " · IPP" : ""}${p.raw ? " · RAW 9100" : ""}${p.reasons ? " · " + esc(p.reasons) : ""}</span>
       <div class="dev-actions">
+        ${p.mac
+          ? `<button class="btn small" data-wake-mac="${esc(p.mac)}" title="Send a magic packet to this printer">${svg("power")} Wake</button>`
+          : `<button class="btn small" disabled title="No MAC address known for this printer">${svg("power")} Wake</button>`}
         <a class="btn small" href="${esc(p.web)}" target="_blank" rel="noopener">Web admin</a>
         <button class="btn small btn-primary" data-print="${esc(p.model || p.name)}" data-printip="${esc(p.ip)}">Test page</button>
         <button class="btn small" data-copyip="${esc(p.ip)}">Copy IP</button>
@@ -2166,22 +2412,27 @@ function renderCloud(st) {
 function renderDevices(st) {
   const sel = state.rail.sel;
   const selfMac = ((st.devices || []).find(x => x.name === st.host) || {}).mac || "";
+  const selfIp = primaryIp(st);
+  const selfPort = st.hubPort || 8090;
   const cards = [];
   cards.push(`<article class="dev-card${sel === "local" ? " is-sel" : ""}" data-machine="local" title="Show this PC's shared drives">
     <div class="dev-top">
       <span class="dev-name">${svg("desktop")}<b>${esc(st.host)}</b></span>
       <span class="state on">Online</span>
     </div>
-    <span class="dev-meta">This PC · ${esc(primaryIp(st))}${selfMac ? " · <span>" + esc(selfMac) + "</span>" : ""} · ${esc(st.os)}</span>
+    <span class="dev-meta">This PC · ${esc(selfIp)}${selfMac ? " · <span>" + esc(selfMac) + "</span>" : ""} · ${esc(st.os)}</span>
     <div class="dev-actions">
-      ${selfMac ? `<button class="btn small" data-wake-mac="${esc(selfMac)}" title="Wake packet for this PC — useful if it sleeps again while the phone keeps trying">${svg("power")} Wake</button>` : ""}
+      ${selfMac
+        ? `<button class="btn small" data-wake-mac="${esc(selfMac)}" title="Wake packet for this PC — useful if it sleeps again while the phone keeps trying">${svg("power")} Wake</button>`
+        : `<button class="btn small" disabled title="No MAC address known for this PC">${svg("power")} Wake</button>`}
       <button class="btn small btn-primary" data-browse-first title="Open this PC's shared folders">${svg("folder")} Files</button>
-      <button class="btn small" data-hub-restart title="Restart the HomeNAS file engine on this PC">${svg("refresh")} Restart hub</button>
+      <a class="btn small" href="http://${esc(selfIp)}:${selfPort}/#home" target="_blank" rel="noopener" title="Open this PC's dashboard">${svg("home")} Dashboard</a>
       <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(st.host)}" title="Shut down this PC — the dashboard goes offline until you power it on">Shut down</button>
     </div>
   </article>`);
 
   (otherDevices(st)).forEach(d => {
+    const dashUrl = d.ip ? `http://${esc(d.ip)}:8090/` : "";
     cards.push(`<article class="dev-card${sel === d.name ? " is-sel" : ""}" data-machine="${esc(d.name)}" title="Show ${esc(d.name)}'s shared drives">
       <div class="dev-top">
         <span class="dev-name">${svg("desktop")}<b>${esc(d.name)}</b></span>
@@ -2189,11 +2440,40 @@ function renderDevices(st) {
       </div>
       <span class="dev-meta"><span>${esc(d.mac)}</span>${d.ip ? " · " + esc(d.ip) : ""}</span>
       <div class="dev-actions">
-        <button class="btn small btn-primary" data-wake="${esc(d.name)}" title="Send a magic packet to ${esc(d.name)}">${svg("power")} Wake</button>
-        <button class="btn small" data-remote-files="${esc(d.name)}" title="Open ${esc(d.name)}'s files in a new tab">${svg("folder")} Files</button>
         ${d.online ? `
-          <button class="btn small" data-power="restart" data-host="${esc(d.name)}" title="Restart ${esc(d.name)} — this PC is not affected">Restart</button>
-          <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(d.name)}" title="Shut down ${esc(d.name)} — this PC is not affected">Shut down</button>` : ""}
+          <button class="btn small btn-primary" data-wake="${esc(d.name)}" title="Send a magic packet to ${esc(d.name)}">${svg("power")} Wake</button>
+          <button class="btn small" data-remote-files="${esc(d.name)}" title="Open ${esc(d.name)}'s files in a new tab">${svg("folder")} Files</button>
+          ${dashUrl
+            ? `<a class="btn small" href="${dashUrl}" target="_blank" rel="noopener" title="Open ${esc(d.name)}'s dashboard">${svg("home")} Dashboard</a>`
+            : `<button class="btn small" disabled title="No IP known for ${esc(d.name)}">${svg("home")} Dashboard</button>`}
+          <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(d.name)}" title="Shut down ${esc(d.name)} — this PC is not affected">Shut down</button>`
+        : `
+          <button class="btn small btn-primary" data-wake="${esc(d.name)}" title="Send a magic packet to ${esc(d.name)}">${svg("power")} Wake</button>`}
+      </div>
+    </article>`);
+  });
+
+  const pairedIps = new Set((st.devices || []).map(d => d.ip).filter(Boolean));
+  const macKey = m => String(m || "").replace(/[^0-9A-Fa-f]/g, "").toUpperCase();
+  const pairedMacs = new Set((st.devices || []).map(d => macKey(d.mac)).filter(Boolean));
+  ((state.printers && state.printers.printers) || []).forEach(p => {
+    if (!p.ip) return;
+    const pmac = macKey(p.mac);
+    if (pairedIps.has(p.ip) || (pmac && pairedMacs.has(pmac))) return;
+    const awake = !p.asleep && (p.state === "idle" || p.state === "ready");
+    const pstate = p.asleep ? "Asleep" : (p.state || "awake");
+    cards.push(`<article class="dev-card" title="Network printer found on this LAN">
+      <div class="dev-top">
+        <span class="dev-name">${svg("printer")}<b>${esc(p.model || p.name)}</b></span>
+        <span class="state ${awake ? "on" : "off"}">${esc(pstate)}</span>
+      </div>
+      <span class="dev-meta">Printer · ${esc(p.ip)}${p.mac ? " · <span>" + esc(p.mac) + "</span>" : ""}${p.ipp ? " · IPP" : ""}${p.raw ? " · RAW 9100" : ""}</span>
+      <div class="dev-actions">
+        ${p.mac
+          ? `<button class="btn small btn-primary" data-wake-mac="${esc(p.mac)}" title="Send a magic packet to this printer">${svg("power")} Wake</button>`
+          : `<button class="btn small" disabled title="No MAC address known for this printer">${svg("power")} Wake</button>`}
+        <a class="btn small" href="${esc(p.web || ("http://" + p.ip + "/"))}" target="_blank" rel="noopener" title="Open the printer's web admin page">${svg("home")} Web admin</a>
+        <button class="btn small" data-copyip="${esc(p.ip)}">Copy IP</button>
       </div>
     </article>`);
   });
@@ -2208,9 +2488,15 @@ function renderDevices(st) {
       </div>
       <span class="dev-meta"><span>${esc(h.ip)}</span> · found on LAN${h.vendor ? " · " + esc(h.vendor) : ""}</span>
       <div class="dev-actions">
-        ${h.mac ? `<button class="btn small" data-wake-mac="${esc(h.mac)}" title="Send a magic packet to ${esc(label)}">${svg("power")} Wake</button>` : ""}
-        ${hubOpen ? `<button class="btn small" data-lan-files="${esc(h.ip)}" title="Open HomeNAS on ${esc(label)}">${svg("folder")} Files</button>` : ""}
-        <button class="btn small" data-power="restart" data-host="${esc(h.ip)}" title="Restart ${esc(h.ip)} — this PC is not affected">Restart</button>
+        ${h.mac
+          ? `<button class="btn small" data-wake-mac="${esc(h.mac)}" title="Send a magic packet to ${esc(label)}">${svg("power")} Wake</button>`
+          : `<button class="btn small" disabled title="No MAC address known for ${esc(label)}">${svg("power")} Wake</button>`}
+        ${hubOpen
+          ? `<button class="btn small" data-lan-files="${esc(h.ip)}" title="Open HomeNAS on ${esc(label)}">${svg("folder")} Files</button>`
+          : `<button class="btn small" disabled title="${esc(label)} does not run HomeNAS on 8090">${svg("folder")} Files</button>`}
+        ${hubOpen
+          ? `<a class="btn small" href="http://${esc(h.ip)}:8090/" target="_blank" rel="noopener" title="Open ${esc(label)}'s dashboard">${svg("home")} Dashboard</a>`
+          : `<button class="btn small" disabled title="${esc(label)} does not run HomeNAS on 8090">${svg("home")} Dashboard</button>`}
         <button class="btn small btn-danger" data-power="shutdown" data-host="${esc(h.ip)}" title="Shut down ${esc(h.ip)} — this PC is not affected">Shut down</button>
       </div>
     </article>`);
@@ -3511,6 +3797,24 @@ async function addScannedCameras() {
 
 /* ---------------------------------------------------------------- events */
 function bindEvents() {
+  let installPrompt = null;
+  window.addEventListener("beforeinstallprompt", e => {
+    e.preventDefault();
+    installPrompt = e;
+    const btn = $("#installPwaBtn");
+    if (btn) btn.hidden = false;
+  });
+  const installBtn = $("#installPwaBtn");
+  if (installBtn) installBtn.addEventListener("click", async () => {
+    if (!installPrompt) {
+      toast("Use the browser menu → Add to Home screen", false);
+      return;
+    }
+    installPrompt.prompt();
+    try { await installPrompt.userChoice; } catch (e) { /* ignored */ }
+    installPrompt = null;
+    installBtn.hidden = true;
+  });
   $("#tabs").addEventListener("click", e => {
     const t = e.target.closest(".tab");
     if (t) setView(t.dataset.view);
@@ -3726,6 +4030,28 @@ function bindEvents() {
     const c = e.target.closest("[data-crumb]");
     if (c) navTo(c.dataset.crumb);
   });
+  const onFm = (sel, ev, fn) => { const el = $(sel); if (el) el.addEventListener(ev, fn); };
+  onFm("#navBackBtn", "click", () => openHistory(-1));
+  onFm("#navFwdBtn", "click", () => openHistory(1));
+  onFm("#navUpBtn", "click", goUp);
+  onFm("#navRefreshBtn", "click", () => refreshFiles(true));
+  onFm("#pathEditBtn", "click", openPathEditor);
+  onFm("#pathCancelBtn", "click", closePathEditor);
+  onFm("#pathForm", "submit", async e => {
+    e.preventDefault();
+    const val = $("#pathInput").value;
+    closePathEditor();
+    await goToTypedPath(val);
+  });
+  onFm("#pathInput", "keydown", e => {
+    if (e.key === "Escape") { e.preventDefault(); closePathEditor(); }
+  });
+  onFm("#selectAllBtn", "click", () => {
+    const vis = visibleEntries();
+    const allOn = vis.length > 0 && vis.every(e => state.selected.has(e.path));
+    selectAllVisible(!allOn);
+  });
+  onFm("#selZipBtn", "click", zipSelected);
 
   ["#fileList", "#fileGrid"].forEach(sel => {
     $(sel).addEventListener("click", async e => {
@@ -3818,6 +4144,7 @@ function bindEvents() {
     const sel = selectedEntries();
     if (act === "view") return viewSelected();
     if (act === "rename") return renameSelected();
+    if (act === "zip") return zipSelected();
     if (act === "copy") return openDest("copy");
     if (act === "move") return openDest("move");
     if (act === "delete") return sel.length === 1 ? deleteEntry(sel[0]) : deleteSelected();
@@ -3829,6 +4156,22 @@ function bindEvents() {
   });
   window.addEventListener("scroll", closeCtx, true);
   document.addEventListener("keydown", e => { if (e.key === "Escape") closeCtx(); });
+
+  document.addEventListener("keydown", e => {
+    if (state.view !== "files" || e.defaultPrevented) return;
+    const pf = $("#pathForm");
+    if (e.key === "Escape" && pf && !pf.hidden) { e.preventDefault(); closePathEditor(); return; }
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+    if (document.querySelector("dialog[open]")) return;
+    if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); openHistory(-1); return; }
+    if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); openHistory(1); return; }
+    if (e.altKey && e.key === "ArrowUp") { e.preventDefault(); goUp(); return; }
+    if (!e.altKey && !e.ctrlKey && !e.metaKey && e.key === "Backspace") { e.preventDefault(); goUp(); return; }
+    if (!e.altKey && !e.ctrlKey && !e.metaKey && e.key === "F5") { e.preventDefault(); refreshFiles(true); return; }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "l") { e.preventDefault(); openPathEditor(); return; }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") { e.preventDefault(); selectAllVisible(true); return; }
+  });
 
   $("#newFolderBtn").addEventListener("click", async () => {
     if (phoneReadonly()) return;
@@ -3960,6 +4303,8 @@ function bindEvents() {
   if (pBtn) pBtn.addEventListener("click", () => loadPrinters(true));
   const pCards = $("#printerCards");
   if (pCards) pCards.addEventListener("click", e => {
+    const wm = e.target.closest("[data-wake-mac]");
+    if (wm) return wakeMac(wm.dataset.wakeMac);
     const t = e.target.closest("[data-print]");
     if (t) return testPrint(t.dataset.print);
     const c = e.target.closest("[data-copyip]");
@@ -3967,6 +4312,16 @@ function bindEvents() {
   });
   const sBtn = $("#scanPageBtn");
   if (sBtn) sBtn.addEventListener("click", scanPage);
+
+  const tsBtn = $("#tsRefreshBtn");
+  if (tsBtn) tsBtn.addEventListener("click", () => loadTailscale(true));
+  const tsBox = $("#tailscaleBox");
+  if (tsBox) tsBox.addEventListener("click", e => {
+    if (e.target.closest("[data-ts-refresh]")) return loadTailscale(true);
+    if (e.target.closest("[data-ts-copy]") && state.tailscale && state.tailscale.url) {
+      return copyText(state.tailscale.url);
+    }
+  });
 
   const sysBtn = $("#sysinfoBtn");
   if (sysBtn) sysBtn.addEventListener("click", () => loadSysinfo(true));
@@ -4118,6 +4473,8 @@ function bindEvents() {
     if (wm) return wakeMac(wm.dataset.wakeMac);
     const lf = e.target.closest("[data-lan-files]");
     if (lf) { window.open(`http://${lf.dataset.lanFiles}:8090/#files`, "_blank", "noopener"); return; }
+    const cp = e.target.closest("[data-copyip]");
+    if (cp) return copyText(cp.dataset.copyip);
     const b = e.target.closest("[data-browse-first]");
     if (b) {
       const first = (state.status?.sources || []).find(s => s.exists);
@@ -4324,6 +4681,27 @@ async function boot() {
 
   checkUpdate();
   setInterval(() => { if (!document.hidden) checkUpdate(); }, 30 * 60 * 1000);
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => { /* plain http LAN: PWA needs https */ });
+  }
+
+  const shareQ = new URLSearchParams(location.search);
+  if (shareQ.has("shared")) {
+    const n = parseInt(shareQ.get("shared"), 10) || 0;
+    history.replaceState(null, "", location.pathname + "#files");
+    setView("files", false);
+    setTimeout(() => toast(`${n} file${n === 1 ? "" : "s"} received from the phone`), 500);
+  } else if (shareQ.has("sharerr")) {
+    const why = shareQ.get("sharerr");
+    history.replaceState(null, "", location.pathname + (location.hash || "#home"));
+    setTimeout(() => toast(
+      why === "nosource"
+        ? "Share failed: no shared folder to receive the file"
+        : why === "nofiles"
+          ? "Nothing to upload — pick photos or files when sharing"
+          : "Share failed — try again from the phone", true), 500);
+  }
 }
 
 boot();
