@@ -299,16 +299,28 @@ function fillFileRoots(st) {
 function fillMediaRoots(st) {
   const sel = $("#mediaRootSel");
   if (!sel) return;
+  const remote = state.rail && state.rail.sel !== "local";
+  const raw = remote ? (state.rail.roots || []) : ((st && st.sources) || []);
   const isDrive = s => /^[A-Za-z]:\\?$/.test(s.path) || /^\/(media|mnt|run\/media)\//.test(s.path);
   const isSystem = s => /^c:\\?$/i.test(s.path);
-  const roots = (st.sources || []).filter(s => s.exists)
+  const roots = raw.filter(s => s.exists)
     .sort((a, b) => (isSystem(b) - isSystem(a)) || (isDrive(b) - isDrive(a)) || ((b.total || 0) - (a.total || 0)));
-  const sig = roots.map(s => s.path + "|" + s.name).join("~");
+  const sig = (remote ? "peer:" + state.rail.host + "|" : "local|") +
+    roots.map(s => s.path + "|" + s.name).join("~");
   if (sel.dataset.sig !== sig) {
-    const prev = sel.dataset.user ? sel.value : (state.media.root || state.root || "");
-    sel.innerHTML = roots.map(s => `<option value="${esc(s.path)}">${esc(s.name)}</option>`).join("");
+    const prev = sel.dataset.user ? sel.value : "";
+    const opts = remote
+      ? [["", "All drives"], ...roots.map(s => [s.path, srcLabel(s)])]
+      : roots.map(s => [s.path, srcLabel(s)]);
+    sel.innerHTML = opts.map(([v, label]) => `<option value="${esc(v)}">${esc(label)}</option>`).join("");
     sel.dataset.sig = sig;
-    sel.value = roots.some(s => s.path === prev) ? prev : (roots[0]?.path || "");
+    const has = v => opts.some(o => o[0] === v);
+    let want = remote
+      ? ((state.media.peer && state.media.root) || "")
+      : (state.media.root || state.root || "");
+    if (!has(want)) want = opts[0]?.[0] || "";
+    if (sel.dataset.user && has(prev)) want = prev;
+    sel.value = want;
   }
 }
 
@@ -353,6 +365,8 @@ function railMachineIp(name) {
 
 function selectMachine(name) {
   const st = state.status || {};
+  const mediaSel = $("#mediaRootSel");
+  if (mediaSel) delete mediaSel.dataset.user;
   if (!name || name === "local") {
     state.rail = { sel: "local", host: "", name: st.host || "This PC", roots: null, busy: false, error: "" };
     state.remote = null;
@@ -364,7 +378,7 @@ function selectMachine(name) {
       const first = (st.sources || []).find(s => s.exists);
       if (first) openPath(first.path, first.name);
     }
-    if (state.view === "media") { state.media.peer = null; scanMedia(); }
+    if (state.view === "media") { state.media.peer = null; fillMediaRoots(st); scanMedia(); }
     return;
   }
   state.rail = { sel: name, host: railMachineIp(name), name, roots: null, busy: true, error: "" };
@@ -372,7 +386,7 @@ function selectMachine(name) {
   renderRailRoots();
   renderDevices(st);
   if (state.view === "drives") renderDrivesView(st);
-  if (state.view === "media") scanPeerMedia(state.rail.host, "", name);
+  if (state.view === "media") { fillMediaRoots(st); scanPeerMedia(state.rail.host, "", "all drives"); }
   loadRailRoots();
 }
 
@@ -393,6 +407,7 @@ async function loadRailRoots() {
     if (state.rail === r) {
       r.busy = false;
       renderRailRoots();
+      if (state.status) fillMediaRoots(state.status);
       if (state.view === "drives" && state.status) renderDrivesView(state.status);
       if (state.view === "files" && !state.remote && r.roots && r.roots.length) {
         openPeerPath(r.host, r.roots[0].path, r.roots[0].name);
@@ -532,8 +547,10 @@ function setView(name, push = true) {
       ? `${state.media.items.length} items from ${state.media.name}`
       : "Scan a drive to collect photos, videos and audio in one wall.";
     renderDlna(state.status);
+    if (state.status) fillMediaRoots(state.status);
+    if (state.rail.sel !== "local" && state.rail.roots === null && !state.rail.busy) loadRailRoots();
     if (!state.media.items.length && !state.media.busy) {
-      if (state.rail.sel !== "local") scanPeerMedia(state.rail.host, "", state.rail.name);
+      if (state.rail.sel !== "local") scanPeerMedia(state.rail.host, "", "all drives");
       else scanMedia();
     }
   }
@@ -1335,6 +1352,14 @@ function mediaKindOf(ext) {
 
 function mediaMeta() {
   const sel = $("#mediaRootSel");
+  const remote = state.rail && state.rail.sel !== "local";
+  if (remote) {
+    const root = (sel && sel.value) || "";
+    const name = sel && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]
+      ? sel.options[sel.selectedIndex].text
+      : "all drives";
+    return { root, name };
+  }
   const root = (sel && sel.value) || state.root ||
     (state.status?.sources || []).find(s => s.exists)?.path || "";
   const name = sel && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]
@@ -1344,6 +1369,11 @@ function mediaMeta() {
 }
 
 async function scanMedia(meta) {
+  const remote = state.rail && state.rail.sel !== "local";
+  if (remote) {
+    const m = meta || mediaMeta();
+    return scanPeerMedia(state.rail.host, m.root || "", m.root ? (m.name || m.root) : "all drives");
+  }
   const m = meta || mediaMeta();
   if (!m.root) { toast("Add a shared drive first", true); return; }
   if (state.media.busy) { state.media.pending = m; return; }
@@ -1403,6 +1433,7 @@ async function runMediaScan(meta) {
 
 function switchMediaRoot() {
   const meta = mediaMeta();
+  if (state.rail && state.rail.sel !== "local") { scanMedia(meta); return; }
   if (!meta.root) { toast("Add a shared drive first", true); return; }
   state.media.token++;
   state.media.items = [];
@@ -1671,11 +1702,12 @@ function mediaPeerHosts() {
 }
 
 async function deepScanMedia() {
+  const remote = state.rail && state.rail.sel !== "local";
   const meta = mediaMeta();
-  if (!meta.root) { toast("Add a shared drive first", true); return; }
+  if (!remote && !meta.root) { toast("Add a shared drive first", true); return; }
   state.mediaLimit = 1500;
   toast("Deep scan running — this can take a while on big drives");
-  await runMediaScan(meta);
+  await scanMedia(meta);
 }
 
 /* ---------------------------------------------------------------- player */
@@ -3980,7 +4012,14 @@ function bindEvents() {
       const host = rd.dataset.rhost;
       const path = rd.dataset.rpath;
       const nm = rd.dataset.rname || path;
-      if (state.view === "media") return scanPeerMedia(host, path, nm);
+      if (state.view === "media") {
+        const sel = $("#mediaRootSel");
+        if (sel && [...sel.options].some(o => o.value === path)) {
+          sel.value = path;
+          sel.dataset.user = "1";
+        }
+        return scanPeerMedia(host, path, nm);
+      }
       return openPeerPath(host, path, nm);
     }
     const d = e.target.closest("[data-drive]");

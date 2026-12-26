@@ -89,7 +89,7 @@
     <span class="hud-clock" id="hudClock">--:--:--</span>
     <span class="stat-chip"><b id="cpuChip">—</b><small>CPU</small></span>
     <span class="stat-chip"><b id="ramChip">—</b><small>RAM</small></span>
-    <a class="icon-btn" id="catalogBtn" href="http://192.168.1.18:8089/" target="_blank" rel="noopener" title="Project Catalog (LAN 192.168.1.18:8089 | Tailscale 100.123.66.58:8089)" style="text-decoration:none"><svg class="i"><use href="#i-grid"/></svg></a>
+    <a class="icon-btn" id="catalogBtn" href="#" target="_blank" rel="noopener" title="Project Catalog — all dashboards" style="text-decoration:none"><svg class="i"><use href="#i-grid"/></svg></a>
     <button class="icon-btn" id="guideBtn" title="Setup guide"><svg class="i"><use href="#i-help"/></svg></button>
     <button class="icon-btn" id="themeBtn" title="Switch theme"><svg class="i"><use href="#i-moon"/></svg></button>
   </div>
@@ -137,14 +137,14 @@
           <p class="lead">Your desktop sleeps until you need it. Wake it, roam every drive, preview anything — from this PC, your phone or a tablet.</p>
           <div class="hero-actions">
             <button class="btn btn-primary" data-go="files">Browse files <svg class="i"><use href="#i-chev-r"/></svg></button>
-            <a class="btn" id="catalogHero" href="http://192.168.1.18:8089/" target="_blank" rel="noopener"><svg class="i"><use href="#i-grid"/></svg> Project Catalog</a>
+            <a class="btn" id="catalogHero" href="#" target="_blank" rel="noopener"><svg class="i"><use href="#i-grid"/></svg> Project Catalog</a>
             <button class="btn" id="heroWakeBtn"><svg class="i"><use href="#i-power"/></svg> <span id="heroWakeLabel">Wake</span></button>
             <a class="btn" href="/app.apk" download><svg class="i"><use href="#i-phone"/></svg> Android app</a>
           </div>
           <div class="catalog-ref" id="catalogRef" style="margin:0 0 12px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--panel);font-size:13px;line-height:1.6">
             <b>Project Catalog</b> &mdash; your apps dashboard (runs on RYZ5000)<br>
-            LAN: <a id="catalogLan" href="http://192.168.1.18:8089/" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;word-break:break-all">http://192.168.1.18:8089/</a><br>
-            External (via Tailscale): <a id="catalogExt" href="http://100.123.66.58:8089/" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;word-break:break-all">http://100.123.66.58:8089/</a>
+            This network: <a id="catalogLan" href="#" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;word-break:break-all">—</a><br>
+            Via Tailscale (anywhere): <a id="catalogExt" href="http://catalog-cloud:8089/" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;word-break:break-all">http://catalog-cloud:8089/</a>
           </div>
           <p class="fine" id="engineLine">Checking the file engine…</p>
         </div>
@@ -188,6 +188,27 @@
           <p class="fine">Same Wi-Fi → use the 192.168 address. Away from home → use your Tailscale address.</p>
         </article>
       </div>
+
+      <article class="card" id="portsCard" style="margin-top:16px">
+        <div class="card-head"><h2>Ports &amp; dashboards on this PC</h2><span class="fine" id="portsCount">—</span></div>
+        <p class="fine">Every web dashboard on this machine. <b>Internal ports</b> listen on this PC only — use <b>Open</b>: it goes through the Project Catalog launcher (port 8089), which starts the dashboard if needed and serves it on its public port (10000 + internal port).</p>
+        <div style="overflow-x:auto;margin-top:8px">
+          <table style="width:100%;border-collapse:collapse;font-size:13px">
+            <thead>
+              <tr style="text-align:left;color:var(--muted)">
+                <th style="padding:6px 10px 6px 0">Dashboard</th>
+                <th style="padding:6px 10px">Internal port</th>
+                <th style="padding:6px 10px">Public port</th>
+                <th style="padding:6px 10px">Status</th>
+                <th style="padding:6px 0"></th>
+              </tr>
+            </thead>
+            <tbody id="portsBody"></tbody>
+          </table>
+        </div>
+        <p class="fine" id="portsHint" style="margin-top:8px"></p>
+        <p class="fine" style="margin-top:4px">Full catalog: <a id="catalogLan2" href="#" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;word-break:break-all">—</a> &middot; anywhere over Tailscale: <a href="http://catalog-cloud:8089/" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;word-break:break-all">http://catalog-cloud:8089/</a></p>
+      </article>
 
       <div class="grid g2" style="margin-top:16px">
         <article class="card">
@@ -939,13 +960,82 @@
 <script src="/app.js"></script>
 <script>
 (function () {
-  var h = location.hostname || "192.168.1.18";
-  if (h === "127.0.0.1" || h === "localhost" || h === "::1") h = "192.168.1.18";
-  var url = location.protocol + "//" + h + ":8089/";
+  var h = location.hostname || "localhost";
+  var catBase = location.protocol + "//" + h + ":8089";
+  var catUrl = catBase + "/";
   ["catalogBtn", "catalogHero"].forEach(function (id) {
     var el = document.getElementById(id);
-    if (el) el.href = url;
+    if (el) el.href = catUrl;
   });
+  ["catalogLan", "catalogLan2"].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) { el.href = catUrl; el.textContent = catUrl; }
+  });
+  var ext = document.getElementById("catalogExt");
+  if (ext) { ext.href = "http://catalog-cloud:8089/"; ext.textContent = "http://catalog-cloud:8089/"; }
+
+  // ---- Ports & dashboards on this PC ----
+  var ITEMS = [{"name": "Project Catalog (launcher)", "port": 8089, "pub": null, "open": "catalog", "note": "Starts and proxies every dashboard below"}, {"name": "FileBrowser file engine", "port": 8080, "pub": null, "open": null, "note": "Built-in file manager behind Files (this PC only)"}, {"name": "HomeLAN Suite", "port": 8095, "pub": 18095, "open": "go/homelan-suite", "note": "Home LAN dashboard suite", "static": false}, {"name": "HomeNAS 3.4.5 (installed copy)", "port": 8090, "pub": 18090, "open": "go/HomeNAS-Final", "note": "This NAS hub — files, media, drives, phones", "static": false}, {"name": "CPR Pulse", "port": 8000, "pub": 18000, "open": "go/cpr-scanner", "note": "CPR Pulse", "static": false}, {"name": "ZoneDesk", "port": 8777, "pub": 18777, "open": "go/ZoneDesk", "note": "ZoneDesk", "static": false}, {"name": "PulseDeck", "port": 8787, "pub": 18787, "open": "go/PulseDeck", "note": "PulseDeck", "static": false}, {"name": "NiftyZone Pro", "port": 3001, "pub": 13001, "open": "go/india-ds-scanner", "note": "NiftyZone Pro", "static": false}, {"name": "NSE Setup Fusion", "port": 8091, "pub": 18091, "open": "go/Fusion-setup", "note": "NSE Setup Fusion", "static": false}, {"name": "DemandSupplyScanner (Streamlit)", "port": 8501, "pub": 18501, "open": "go/copilot-ds", "note": "Demand/Supply scanner (Streamlit)", "static": false}, {"name": "PatternScanner (Streamlit)", "port": 8502, "pub": 18502, "open": "go/copilot-pattern", "note": "Pattern scanner (Streamlit)", "static": false}, {"name": "UDTS Scanner (Streamlit)", "port": 8503, "pub": 18503, "open": "go/copilot-udts", "note": "UDTS scanner (Streamlit)", "static": false}, {"name": "Daily Pattern Screener (Streamlit)", "port": 8504, "pub": 18504, "open": "go/daily-screener", "note": "Daily pattern screener (Streamlit)", "static": false}, {"name": "Investment Tracker (HTML)", "port": null, "pub": null, "open": "go/nse-dashboard-html", "note": "Investment tracker (static HTML)", "static": true}, {"name": "Demand/Supply dashboard (HTML)", "port": null, "pub": null, "open": "go/demand-supply-html", "note": "Demand/Supply dashboard (static HTML)", "static": true}, {"name": "DeepTrack (installed copy)", "port": 5000, "pub": 15000, "open": "go/DeepTrack1", "note": "DeepTrack investment tracker", "static": false}, {"name": "Drishti", "port": 8788, "pub": 18788, "open": "go/qoder-drishti", "note": "Drishti chart studio", "static": false}, {"name": "Index Options Scanner", "port": 8078, "pub": 18078, "open": "go/qoder-index-options", "note": "Index options scanner", "static": false}, {"name": "Nifty50 Volume-Delta Scanner", "port": 8077, "pub": 18077, "open": "go/qoder-nifty50-vd", "note": "Nifty50 volume-delta scanner", "static": false}, {"name": "NSE Pattern Radar", "port": 8001, "pub": 18001, "open": "go/qoder-pattern-radar", "note": "NSE pattern radar", "static": false}, {"name": "NSE Momentum Scanner", "port": 8766, "pub": 18766, "open": "go/qoder-nse-scanner", "note": "NSE momentum scanner", "static": false}, {"name": "OptionsScanner (demo)", "port": 8765, "pub": 18765, "open": "go/qoder-options-scanner", "note": "Options scanner (demo)", "static": false}, {"name": "SD Radar", "port": 8789, "pub": 18789, "open": "go/qoder-sd-radar", "note": "SD Radar", "static": false}, {"name": "NSE scanner hub", "port": 8081, "pub": 18081, "open": "go/qoder-nse-hub", "note": "NSE scanner hub", "static": false}, {"name": "NSE 500 Pattern Scanner", "port": 8002, "pub": 18002, "open": "go/qoder-nse500", "note": "NSE 500 pattern scanner", "static": false}];
+  var body = document.getElementById("portsBody");
+  var countEl = document.getElementById("portsCount");
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+      return {"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;"}[c];
+    });
+  }
+  if (body) {
+    var nApps = 0;
+    ITEMS.forEach(function (it) {
+      var tr = document.createElement("tr");
+      tr.style.borderTop = "1px solid var(--line)";
+      var open = "";
+      if (it.open === "catalog") { open = catUrl; }
+      else if (it.open) { open = catBase + "/" + it.open; }
+      if (it.open) nApps++;
+      tr.innerHTML =
+        '<td style="padding:7px 10px 7px 0"><b>' + esc(it.name) + '</b>' +
+        (it.note ? '<div class="fine">' + esc(it.note) + '</div>' : "") + "</td>" +
+        '<td style="padding:7px 10px">' + (it.port ? it.port : "—") + (it.static ? ' <span class="fine">static</span>' : "") + "</td>" +
+        '<td style="padding:7px 10px">' + (it.pub ? it.pub : "—") + "</td>" +
+        '<td style="padding:7px 10px"><span class="badge"' + (it.open ? ' data-st="' + esc(it.open.replace("go/", "")) + '"' : "") + ">—</span></td>" +
+        '<td style="padding:7px 0;text-align:right">' + (open
+          ? '<a class="btn small" href="' + esc(open) + '" target="_blank" rel="noopener">Open</a>'
+          : '<span class="fine">internal only</span>') + "</td>";
+      body.appendChild(tr);
+    });
+    var nInternal = 0;
+    ITEMS.forEach(function (it) { if (!it.open) nInternal++; });
+    if (countEl) countEl.textContent = nApps + " dashboards + " + nInternal + " internal";
+  }
+
+  // Live status (best effort — works only if the launcher allows cross-origin reads)
+  var hint = document.getElementById("portsHint");
+  function paint(st) {
+    var got = 0;
+    Object.keys(st || {}).forEach(function (id) {
+      var el = body ? body.querySelector('[data-st="' + id + '"]') : null;
+      if (!el) return;
+      var s = (st[id] && st[id].state) || "?";
+      got++;
+      if (s === "running") { el.textContent = "Running"; el.classList.add("good"); }
+      else if (s === "static") { el.textContent = "Static page"; el.classList.add("good"); }
+      else { el.textContent = "Idle — Open starts it"; }
+    });
+    return got;
+  }
+  function poll() {
+    fetch(catBase + "/api/status", {cache: "no-store"})
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (st) {
+        if (st && paint(st) && hint) hint.textContent = "Live status from the catalog launcher.";
+      })
+      .catch(function () {
+        if (hint && !hint.textContent) hint.textContent = "Live status is not readable from this page (launcher cross-origin policy) — click Open to start or reach a dashboard.";
+        if (body) Array.prototype.forEach.call(body.querySelectorAll("[data-st]"), function (el) { if (el.textContent === "—") el.textContent = "click Open"; });
+      });
+  }
+  poll();
+  setInterval(poll, 15000);
 })();
 </script>
 </body>
