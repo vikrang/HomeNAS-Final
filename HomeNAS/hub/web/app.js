@@ -331,6 +331,14 @@ function updateWakeLabel(st) {
   $("#heroWakeBtn").disabled = !dev;
 }
 
+function agoText(ts) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts || 0));
+  if (!ts || s < 90) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return Math.floor(s / 86400) + " d ago";
+}
+
 function renderMachines(st) {
   const rail = state.rail;
   const rows = [];
@@ -338,10 +346,51 @@ function renderMachines(st) {
     <span class="dot on"></span>
     <span class="m-text"><b>${esc(st.host)} (This PC)</b><i>${esc(st.platform === "linux" ? "Linux" : "Windows")} · ${esc(primaryIp(st))}</i></span>
   </button>`);
-  otherDevices(st).forEach(d => {
-    rows.push(`<button class="machine${rail.sel === d.name ? " is-sel" : ""}" data-machine="${esc(d.name)}" title="Show ${esc(d.name)}'s shared drives">
-      <span class="dot ${d.online ? "on" : ""}"></span>
-      <span class="m-text"><b>${esc(d.name)}</b><i>${d.online ? "Online" : "Asleep"} · ${esc(d.mac)}</i></span>
+  const macKey = m => String(m || "").replace(/[^0-9A-Fa-f]/g, "").toUpperCase();
+  const known = otherDevices(st);
+  const seenName = new Set(), seenIp = new Set(), seenMac = new Set();
+  const note = (name, ip, mac) => {
+    if (name) seenName.add(String(name).toLowerCase());
+    if (ip) seenIp.add(String(ip));
+    if (mac) seenMac.add(macKey(mac));
+  };
+  known.forEach(d => note(d.name, d.ip, d.mac));
+  // Machines found on the LAN itself (any PC/NAS that answers the hub port),
+  // even when they are not listed in devices.ini.
+  const lanHosts = (state.lan && state.lan.hosts) || [];
+  const lanMachines = lanHosts.filter(h => {
+    if (!h.ip || h.this || h.away || h.paired) return false;
+    if (!["pc", "nas", "file"].includes(h.kind) || !(h.ports || []).includes(8090)) return false;
+    return !seenName.has(String(h.hostname || h.name || "").toLowerCase()) &&
+           !seenIp.has(h.ip) && !(h.mac && seenMac.has(macKey(h.mac)));
+  });
+  lanMachines.forEach(h => note(h.hostname || h.name || h.ip, h.ip, ""));
+  // Machines seen earlier that are not on the network right now.
+  const offline = ((state.lan && state.lan.offline) || []).filter(o =>
+    !seenName.has(String(o.name || o.hostname || "").toLowerCase()) &&
+    !(o.ip && seenIp.has(o.ip)));
+  known.forEach(d => {
+    const ip = d.ip || "";
+    const sub = (d.online ? "Online" : "Offline") + (ip ? " · " + ip : "");
+    rows.push(`<button class="machine${rail.sel === d.name ? " is-sel" : ""}${d.online ? "" : " is-offline"}" data-machine="${esc(d.name)}"${d.online ? "" : " data-offline=\"1\""} title="${d.online ? `Show ${esc(d.name)}'s shared drives` : `${esc(d.name)} is offline — wake it first`}">
+      <span class="dot ${d.online ? "on" : "off"}"></span>
+      <span class="m-text"><b>${esc(d.name)}</b><i>${esc(sub)}</i></span>
+    </button>`);
+  });
+  lanMachines.forEach(h => {
+    const label = h.hostname || h.name || h.ip;
+    rows.push(`<button class="machine${rail.sel === label ? " is-sel" : ""}" data-machine="${esc(label)}" title="Show ${esc(label)}'s shared drives">
+      <span class="dot on"></span>
+      <span class="m-text"><b>${esc(label)}</b><i>Online · ${esc(h.ip)}${h.vendor ? " · " + esc(h.vendor) : ""}</i></span>
+    </button>`);
+  });
+  offline.forEach(o => {
+    const label = o.name || o.ip || "Machine";
+    const when = o.lastSeen ? "Offline · last seen " + agoText(o.lastSeen) : "Offline";
+    const full = o.lastSeen ? new Date(o.lastSeen * 1000).toLocaleString() : "earlier";
+    rows.push(`<button class="machine is-offline" data-machine="${esc(label)}" data-offline="1" title="${esc(label)} is offline — last seen ${esc(full)}">
+      <span class="dot off"></span>
+      <span class="m-text"><b>${esc(label)}</b><i>${esc(when)}</i></span>
     </button>`);
   });
   ((state.pair && state.pair.devices) || []).forEach(p => {
@@ -359,7 +408,7 @@ function railMachineIp(name) {
   const d = (st.devices || []).find(x => x.name === name);
   if (d && d.ip) return d.ip;
   const lan = (state.lan && state.lan.hosts) || [];
-  const h = lan.find(x => (d && sameMac(x.mac, d.mac)) || x.hostname === name);
+  const h = lan.find(x => (d && sameMac(x.mac, d.mac)) || x.hostname === name || x.name === name || x.ip === name);
   return (h && h.ip) || name;
 }
 
@@ -1911,7 +1960,7 @@ async function scanLan(force = false) {
   const btn = $("#lanScanBtn");
   if (btn) btn.disabled = true;
   const hint = $("#lanHint");
-  if (hint) hint.textContent = "Scanning the LAN… ping sweep + ARP + service ports (about 5–10 seconds).";
+  if (hint) hint.textContent = "Scanning the LAN… ARP sweep + service ports (a few seconds).";
   const list = $("#lanList");
   if (list) list.innerHTML = `<p class="fine">Scanning…</p>`;
   try {
@@ -1970,9 +2019,10 @@ function renderLan() {
     </div>`;
   }).join("");
   $("#lanList").innerHTML = rows || `<p class="fine">No devices answered. Check the Wi-Fi / LAN, then scan again.</p>`;
-  $("#lanHint").textContent = `Subnet ${d.subnet || "—"} · ${d.hosts.length} device(s) · scanned ${new Date(d.scanned * 1000).toLocaleTimeString()}`;
+  $("#lanHint").textContent = `Subnet ${d.subnet || "—"} · ${d.hosts.length} device(s)${(d.offline || []).length ? ` · ${d.offline.length} offline` : ""} · scanned ${new Date(d.scanned * 1000).toLocaleTimeString()}`;
   if (state.status) renderPeer(state.status);
   if (state.status) renderDevices(state.status);
+  if (state.status) renderMachines(state.status);
 }
 
 /* ---------------------------------------------------------------- tailscale */
@@ -3960,7 +4010,10 @@ function bindEvents() {
   });
   $("#guideBtn").addEventListener("click", () => window.open("/guide", "_blank"));
 
-  $("#railRefresh").addEventListener("click", () => loadStatus(false));
+  $("#railRefresh").addEventListener("click", () => {
+    loadStatus(false);
+    scanLan(true).then(() => { if (state.view === "twin") twinRefreshHosts(); });
+  });
   $("#railDrives").addEventListener("click", () => {
     if (state.rail.sel !== "local") return loadRailRoots();
     loadStatus(false);
@@ -3997,7 +4050,9 @@ function bindEvents() {
     const ph = e.target.closest("[data-phone-pair]");
     if (ph) return explainPhoneFiles();
     const m = e.target.closest("[data-machine]");
-    if (m) selectMachine(m.dataset.machine);
+    if (!m) return;
+    if (m.dataset.offline) return toast(m.dataset.machine + " is offline — turn it on (or wake it) first", true);
+    selectMachine(m.dataset.machine);
   });
   $("#phoneRailList").addEventListener("click", e => {
     const ph = e.target.closest("[data-phoneopen]");
@@ -4686,6 +4741,8 @@ async function boot() {
 
   const st = await loadStatus(false);
   if (!st) return;
+  // LAN machines show up in the sidebar on every view, not just Devices.
+  ensureLan().then(() => { if (state.view === "twin") twinRefreshHosts(); });
 
   try {
     const me = JSON.parse(localStorage.getItem("hn.pair") || "null");
@@ -4715,6 +4772,7 @@ async function boot() {
   setInterval(() => {
     if (document.hidden) return;
     loadStatus(true);
+    ensureLan();
     if (state.view === "home") loadPair();
   }, 4000);
 
