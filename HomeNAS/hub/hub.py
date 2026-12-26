@@ -2065,8 +2065,83 @@ def _arp_ip_mac(ip):
     return ""
 
 
+_iphlpapi_lib = None
+
+
+def _iphlpapi():
+    """Shared iphlpapi.dll handle for the spawn-free ICMP/ARP helpers (Windows only)."""
+    global _iphlpapi_lib
+    if _iphlpapi_lib is None:
+        lib = ctypes.WinDLL("iphlpapi")
+        lib.IcmpCreateFile.restype = ctypes.c_void_p
+        lib.IcmpSendEcho.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint16,
+                                     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+        lib.IcmpSendEcho.restype = ctypes.c_uint32
+        lib.IcmpCloseHandle.argtypes = [ctypes.c_void_p]
+        lib.GetIpNetTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_int]
+        lib.GetIpNetTable.restype = ctypes.c_uint32
+        _iphlpapi_lib = lib
+    return _iphlpapi_lib
+
+
+def _icmp_echo(ip, wait=400):
+    """One ICMP echo via IcmpSendEcho: no process spawn, a few ms for live hosts.
+    Returns True/False, or None when the fast path is unavailable (caller falls back)."""
+    try:
+        lib = _iphlpapi()
+        addr = struct.unpack("<I", socket.inet_aton(ip))[0]
+        h = lib.IcmpCreateFile()
+        if not h:
+            return None
+        try:
+            buf = ctypes.create_string_buffer(128)
+            n = lib.IcmpSendEcho(h, addr, None, 0, None, buf, len(buf), int(wait))
+            if not n:
+                return False
+            return struct.unpack_from("<I", buf.raw, 4)[0] == 0  # reply Status == IP_SUCCESS
+        finally:
+            lib.IcmpCloseHandle(h)
+    except Exception:
+        return None
+
+
+def _arp_rows_win():
+    """IPv4 neighbour table straight from GetIpNetTable (dynamic entries only).
+    Returns a list of (ip, mac) or None when unavailable (caller falls back to arp -a)."""
+    try:
+        lib = _iphlpapi()
+        size = ctypes.c_uint32(0)
+        if lib.GetIpNetTable(None, ctypes.byref(size), 0) != 122 or size.value < 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value + 256)
+        size = ctypes.c_uint32(len(buf))
+        if lib.GetIpNetTable(buf, ctypes.byref(size), 0) != 0:
+            return None
+        raw = buf.raw
+        count = struct.unpack_from("<I", raw, 0)[0]
+        rows = []
+        for i in range(count):
+            off = 4 + i * 24  # MIB_IPNETROW: dwIndex, dwPhysAddrLen, bPhysAddr[8], dwAddr, dwType
+            if off + 24 > len(raw):
+                break
+            plen = struct.unpack_from("<I", raw, off + 4)[0]
+            addr, typ = struct.unpack_from("<II", raw, off + 16)
+            if plen != 6 or typ != 3:  # dynamic, real MAC
+                continue
+            mac = raw[off + 8:off + 14]
+            rows.append((socket.inet_ntoa(struct.pack("<I", addr)),
+                         "-".join("%02X" % b for b in mac)))
+        return rows
+    except Exception:
+        return None
+
+
 def _arp_rows():
     rows = []
+    if IS_WIN:
+        fast = _arp_rows_win()
+        if fast is not None:
+            return fast
     try:
         if IS_WIN:
             cmd = ["arp", "-a"]
@@ -2105,7 +2180,7 @@ def _nbt_name(ip):
 PROBE_PORTS = (445, 3389, 631, 9100, 515, 8090, 80, 443)
 
 
-def _probe_ports(ip, timeout=0.18):
+def _probe_ports(ip, timeout=0.3):
     """Return (open ports, answered). A host that is up answers a closed port
     with RST in a few ms, so a refused connect still proves it is alive; only
     silent timeouts mean dead or firewalled."""
@@ -2164,6 +2239,10 @@ def _arp_blip(subnet, arp, duration=0.9):
 
 
 def _ping_quiet(ip, wait=400):
+    if IS_WIN:
+        ok = _icmp_echo(ip, wait)
+        if ok is not None:
+            return ok
     try:
         if IS_WIN:
             cmd = ["ping", "-n", "1", "-w", str(wait), ip]
