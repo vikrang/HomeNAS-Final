@@ -1466,11 +1466,9 @@ def ping(host):
         return False
 
 
-def arp_ips(mac):
-    want = re.sub(r"[^0-9a-f]", "", (mac or "").lower())
-    if len(want) != 12:
-        return []
-    ips = []
+def _arp_table():
+    """MAC (12 hex, uppercase) -> LAN IPs listed in the OS ARP / neighbour table."""
+    table = {}
     try:
         cmd = ["arp", "-a"] if IS_WIN else ["ip", "neigh"]
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1478,44 +1476,106 @@ def arp_ips(mac):
         out = p.stdout.decode("mbcs" if IS_WIN else "utf-8", "replace")
         for ip, raw in re.findall(
                 r"(\d+\.\d+\.\d+\.\d+)\s+((?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})", out):
-            if re.sub(r"[^0-9a-f]", "", raw.lower()) == want:
-                ips.append(ip)
+            key = re.sub(r"[^0-9A-Fa-f]", "", raw).upper()
+            bucket = table.setdefault(key, [])
+            if ip not in bucket:
+                bucket.append(ip)
     except Exception:
         pass
-    return ips
+    return table
 
 
-def read_devices():
-    devices = []
-    seen = set()
+def arp_ips(mac):
+    want = re.sub(r"[^0-9a-f]", "", (mac or "").lower())
+    if len(want) != 12:
+        return []
+    return list(_arp_table().get(want.upper(), []))
+
+
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_lan_ip(ip):
+    """True for the home LAN ranges, loopback, link-local and the Tailscale CGNAT range."""
+    try:
+        addr = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        return False
+    if addr.is_private or addr.is_loopback or addr.is_link_local:
+        return True
+    return addr.version == 4 and addr in _TAILNET
+
+
+def _device_answers(ip):
+    return bool(ip) and (ping(ip) or port_open(445, ip, 0.4) or port_open(139, ip, 0.4))
+
+
+def _live_lan_ip(mac, table=None):
+    """Current LAN address of a device's MAC: an ARP-table address that answers,
+    else a host from the last LAN scan. devices.ini IPs go stale after a DHCP
+    lease change, so always prefer what the machine answers on right now."""
+    key = re.sub(r"[^0-9A-Fa-f]", "", mac or "").upper()
+    if len(key) != 12:
+        return ""
+    for cand in (table if table is not None else _arp_table()).get(key, []):
+        if _device_answers(cand):
+            return cand
+    for h in ((_lan_cache.get("data") or {}).get("hosts") or []):
+        if re.sub(r"[^0-9A-Fa-f]", "", str(h.get("mac") or "")).upper() != key:
+            continue
+        cand = str(h.get("ip") or "")
+        if cand and _device_answers(cand):
+            return cand
+    return ""
+
+
+def _device_hosts():
+    """devices.ini rows without any network probe: name, MAC and the configured
+    host (IP literal or resolved name, '' when it does not resolve)."""
+    rows = []
     for line in read_text(ROOT / "devices.ini").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         name, rest = line.split("=", 1)
-        if name.strip().lower() in seen:
-            continue
-        seen.add(name.strip().lower())
         parts = [p.strip() for p in rest.split(",")]
-        mac = parts[0]
         host = parts[1] if len(parts) > 1 and parts[1] else name.strip()
         ip = ""
         try:
             ip = socket.gethostbyname(host)
         except OSError:
             pass
-        online = ping(host)
-        if not online:
-            # Name may not resolve via DNS/NetBIOS; find the PC by MAC in the ARP
-            # table, then confirm it answers ICMP or an SMB port.
-            for cand in arp_ips(mac):
-                if ping(cand) or port_open(445, cand, 0.4) or port_open(139, cand, 0.4):
-                    online = True
-                    ip = ip or cand
-                    break
-        if name.strip().upper() == host_name().upper():
-            ip = primary_ip() or ip
-        devices.append({"name": name.strip(), "mac": mac, "online": online, "ip": ip})
+        rows.append({"name": name.strip(), "mac": parts[0], "host": host, "ip": ip})
+    return rows
+
+
+def read_devices():
+    devices = []
+    seen = set()
+    table = _arp_table()
+    for d in _device_hosts():
+        name, mac, host, ip = d["name"], d["mac"], d["host"], d["ip"]
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        if name.upper() == host_name().upper():
+            devices.append({"name": name, "mac": mac, "online": True,
+                            "ip": primary_ip() or ip})
+            continue
+        # The IP in devices.ini goes stale when the router hands out a new lease
+        # (and a PC name can resolve to a 100.x Tailscale address). The ARP table
+        # knows the live LAN address for this MAC, so trust that first.
+        lan = _live_lan_ip(mac, table)
+        online = bool(lan)
+        if lan:
+            ip = lan
+        elif ping(host):
+            online = True
+            if not _is_lan_ip(ip):
+                lan = _live_lan_ip(mac)  # the ping above refreshed the ARP table
+                if lan:
+                    ip = lan
+        devices.append({"name": name, "mac": mac, "online": online, "ip": ip})
     return devices
 
 
@@ -2726,12 +2786,21 @@ def _peer_base(host):
         raise ValueError("invalid PC name or IP")
     try:
         ip = socket.gethostbyname(host)
-        addr = ipaddress.ip_address(ip)
-    except (OSError, ValueError):
+    except OSError:
         raise ValueError("PC not found on the network")
-    if not (addr.is_private or addr.is_loopback or addr.is_link_local):
-        raise ValueError("only machines on the home LAN can be reached")
-    return "http://%s:%d" % (host, HUB_PORT)
+    # devices.ini keeps the last-known IP of each configured PC, but a new DHCP
+    # lease moves it. If that address no longer answers, use the live LAN address
+    # the machine's MAC answers on now (ARP table / last LAN scan).
+    if not port_open(HUB_PORT, ip, 0.3):
+        for d in _device_hosts():
+            if host.lower() in (d["name"].lower(), (d["ip"] or "").lower()):
+                live = _live_lan_ip(d["mac"])
+                if live:
+                    ip = live
+                break
+    if not _is_lan_ip(ip):
+        raise ValueError("only machines on the home LAN or Tailscale can be reached")
+    return "http://%s:%d" % (ip, HUB_PORT)
 
 
 def _peer_is_self(host):
