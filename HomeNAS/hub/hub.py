@@ -164,9 +164,83 @@ def default_sources():
     return lines
 
 
-def local_mac():
+def _win_adapters():
+    """[(mac, [ipv4, ...]), ...] straight from GetAdaptersInfo (a few ms, no spawn).
+    Returns None when the fast path is unavailable (caller falls back to PowerShell)."""
+    try:
+        class _AddrString(ctypes.Structure):
+            pass
+        _AddrString._fields_ = [
+            ("Next", ctypes.POINTER(_AddrString)),
+            ("IpAddress", ctypes.c_char * 16),
+            ("IpMask", ctypes.c_char * 16),
+            ("Context", ctypes.c_uint32),
+        ]
+
+        class _AdapterInfo(ctypes.Structure):
+            pass
+        _AdapterInfo._fields_ = [
+            ("Next", ctypes.POINTER(_AdapterInfo)),
+            ("ComboIndex", ctypes.c_uint32),
+            ("AdapterName", ctypes.c_char * 260),
+            ("Description", ctypes.c_char * 132),
+            ("AddressLength", ctypes.c_uint32),
+            ("Address", ctypes.c_ubyte * 8),
+            ("Index", ctypes.c_uint32),
+            ("Type", ctypes.c_uint32),
+            ("DhcpEnabled", ctypes.c_uint32),
+            ("CurrentIpAddress", ctypes.c_void_p),
+            ("IpAddressList", _AddrString),
+            ("GatewayList", _AddrString),
+            ("DhcpServer", _AddrString),
+            ("HaveWins", ctypes.c_int),
+            ("PrimaryWinsServer", _AddrString),
+            ("SecondaryWinsServer", _AddrString),
+            ("LeaseObtained", ctypes.c_uint32),
+            ("LeaseExpires", ctypes.c_uint32),
+        ]
+        lib = ctypes.WinDLL("iphlpapi")
+        lib.GetAdaptersInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        lib.GetAdaptersInfo.restype = ctypes.c_uint32
+        size = ctypes.c_uint32(0)
+        if lib.GetAdaptersInfo(None, ctypes.byref(size)) != 111 or size.value == 0:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if lib.GetAdaptersInfo(buf, ctypes.byref(size)) != 0:
+            return None
+        out = []
+        p = ctypes.cast(buf, ctypes.POINTER(_AdapterInfo))
+        while p:
+            a = p.contents
+            mac = ("-".join("%02X" % a.Address[i] for i in range(6))
+                   if a.AddressLength == 6 else "")
+            ips = []
+            s = a.IpAddressList
+            while True:
+                ip = s.IpAddress.decode("ascii", "ignore").strip("\x00")
+                if ip:
+                    ips.append(ip)
+                if not s.Next:
+                    break
+                s = s.Next.contents
+            out.append((mac, ips))
+            p = a.Next
+        return out
+    except Exception:
+        return None
+
+
+def local_mac(ip=None):
     mac_re = r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$"
     if IS_WIN:
+        for mac, ips in _win_adapters() or []:
+            if not mac:
+                continue
+            if ip:
+                if ip in ips:
+                    return mac
+            elif any(x not in ("0.0.0.0", "") and not x.startswith(("127.", "169.254.")) for x in ips):
+                return mac
         try:
             out = subprocess.check_output(
                 ["powershell", "-NoProfile", "-Command",
@@ -2339,6 +2413,7 @@ def _lan_host_key(h):
 
 
 def lan_scan(force=False):
+    t0 = time.time()
     with _lan_lock:
         if not force and _lan_cache["data"] and time.time() - _lan_cache["ts"] < 20:
             return _lan_cache["data"]
@@ -2349,6 +2424,7 @@ def lan_scan(force=False):
     arp = {ip: mac for ip, mac in _arp_rows()}
     if subnet:
         _arp_blip(subnet, arp)
+    t_arp = time.time()
     alive = {ip for ip in arp if not prefix or ip.startswith(prefix)}
     if primary:
         alive.add(primary)
@@ -2386,12 +2462,13 @@ def lan_scan(force=False):
                 "vendor": oui_vendor(arp.get(ip, "")), "this": self_ip}
     with ThreadPoolExecutor(24) as ex:
         hosts = [h for h in ex.map(build, sorted(alive, key=lambda x: int(x.rsplit(".", 1)[-1]))) if h]
+    t_hosts = time.time()
     for h in hosts:
         if h["this"]:
             h["name"] = host_name()
             h["hostname"] = host_name()
             if not h["mac"]:
-                h["mac"] = local_mac() or ""
+                h["mac"] = local_mac(primary) or ""
             if h["mac"] and not h["vendor"]:
                 h["vendor"] = oui_vendor(h["mac"])
     by_mac = {_norm_mac(h["mac"]): h for h in hosts if h["mac"]}
@@ -2436,7 +2513,7 @@ def lan_scan(force=False):
                     "lastSeen": now}
     local_macs = {_norm_mac(h["mac"]) for h in hosts if h["this"] and h["mac"]}
     if not local_macs:
-        local_macs = {_norm_mac(local_mac())}
+        local_macs = {_norm_mac(local_mac(primary))}
     local_ips_now = set(ips) | {primary}
     offline = []
     for key, e in list(mem.items()):
@@ -2457,8 +2534,12 @@ def lan_scan(force=False):
     offline.sort(key=lambda e: -e["lastSeen"])
     if mem or LAN_HOSTS_FILE.exists():
         _lan_memory_save(mem)
+    t_end = time.time()
     data = {"subnet": subnet + ".0/24" if subnet else "",
-            "scanned": now, "hosts": hosts, "offline": offline}
+            "scanned": now, "hosts": hosts, "offline": offline,
+            "took": round(t_end - t0, 2),
+            "phases": {"arp": round(t_arp - t0, 2), "hosts": round(t_hosts - t_arp, 2),
+                       "rest": round(t_end - t_hosts, 2)}}
     with _lan_lock:
         _lan_cache["ts"] = time.time()
         _lan_cache["data"] = data
