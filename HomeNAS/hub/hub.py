@@ -2105,23 +2105,62 @@ def _nbt_name(ip):
 PROBE_PORTS = (445, 3389, 631, 9100, 515, 8090, 80, 443)
 
 
-def _probe_ports(ip):
+def _probe_ports(ip, timeout=0.18):
+    """Return (open ports, answered). A host that is up answers a closed port
+    with RST in a few ms, so a refused connect still proves it is alive; only
+    silent timeouts mean dead or firewalled."""
     open_ports = []
+    answered = False
     def one(port):
         s = socket.socket()
-        s.settimeout(0.18)
+        s.settimeout(timeout)
         try:
             s.connect((ip, port))
-            return port
+            return port, True, True
+        except ConnectionRefusedError:
+            return port, False, True
         except OSError:
-            return None
+            return port, False, False
         finally:
             s.close()
     with ThreadPoolExecutor(len(PROBE_PORTS)) as ex:
-        for hit in ex.map(one, PROBE_PORTS):
-            if hit:
-                open_ports.append(hit)
-    return open_ports
+        for port, is_open, ok in ex.map(one, PROBE_PORTS):
+            if is_open:
+                open_ports.append(port)
+            if ok:
+                answered = True
+    return open_ports, answered
+
+
+def _arp_blip(subnet, arp, duration=0.9):
+    """Kick the ARP cache: a UDP datagram to every address in the /24 makes the
+    kernel ARP for each one and every live device answers. Reading the ARP table
+    afterwards is far faster than spawning 254 pings."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return
+    try:
+        for i in range(1, 255):
+            try:
+                s.sendto(b"\x00", ("%s.%d" % (subnet, i), 9))
+            except OSError:
+                pass
+    finally:
+        s.close()
+    deadline = time.time() + duration
+    stable = 0
+    prev = len(arp)
+    while time.time() < deadline:
+        time.sleep(0.12)
+        arp.update(dict(_arp_rows()))
+        if len(arp) == prev:
+            stable += 1
+            if stable >= 2:
+                break
+        else:
+            stable = 0
+        prev = len(arp)
 
 
 def _ping_quiet(ip, wait=400):
@@ -2182,6 +2221,44 @@ def oui_vendor(mac):
     return name
 
 
+LAN_HOSTS_FILE = ROOT / "data" / "lan_hosts.json"
+
+
+def _lan_memory_load():
+    try:
+        data = json.loads(LAN_HOSTS_FILE.read_text(encoding="utf-8"))
+        rows = data.get("hosts") if isinstance(data, dict) else data
+        out = {}
+        for r in rows or []:
+            if isinstance(r, dict) and r.get("key"):
+                out[str(r["key"])] = r
+        return out
+    except Exception:
+        return {}
+
+
+def _lan_memory_save(rows):
+    try:
+        LAN_HOSTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = LAN_HOSTS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"hosts": list(rows.values())}, indent=1), encoding="utf-8")
+        tmp.replace(LAN_HOSTS_FILE)
+    except Exception:
+        pass
+
+
+def _norm_mac(m):
+    return re.sub(r"[^0-9A-Fa-f]", "", str(m or "")).upper()
+
+
+def _lan_host_key(h):
+    name = str(h.get("hostname") or "").strip().lower()
+    if name and name != h.get("ip"):
+        return "name:" + name
+    mac = _norm_mac(h.get("mac"))
+    return "mac:" + mac if mac else "ip:" + str(h.get("ip") or "")
+
+
 def lan_scan(force=False):
     with _lan_lock:
         if not force and _lan_cache["data"] and time.time() - _lan_cache["ts"] < 20:
@@ -2189,24 +2266,33 @@ def lan_scan(force=False):
     ips = local_ips()
     primary = ips[0] if ips else ""
     subnet = ".".join(primary.split(".")[:3]) if primary else ""
+    prefix = subnet + "." if subnet else ""
     arp = {ip: mac for ip, mac in _arp_rows()}
-    alive = set(arp)
     if subnet:
-        pool = ["%s.%d" % (subnet, i) for i in range(1, 255)]
-        with ThreadPoolExecutor(64) as ex:
-            for ip, up in zip(pool, ex.map(_ping_quiet, pool)):
-                if up:
-                    alive.add(ip)
-    hosts = []
+        _arp_blip(subnet, arp)
+    alive = {ip for ip in arp if not prefix or ip.startswith(prefix)}
+    if primary:
+        alive.add(primary)
     def build(ip):
-        ports = _probe_ports(ip)
+        ports, answered = _probe_ports(ip)
+        self_ip = ip == primary
+        # ARP can hold a powered-off host for a couple of minutes; confirm it
+        # still answers a ping before listing it.
+        if not answered and not self_ip and not _ping_quiet(ip, 350):
+            return None
         name = ""
-        if 445 in ports or 3389 in ports or 139 in ports:
-            name = _nbt_name(ip) or ""
+        if 8090 in ports and not self_ip:
+            try:
+                st = _peer_json("http://%s:%d/api/whoami" % (ip, HUB_PORT), timeout=0.8)
+                nm = str(st.get("host") or "").strip()
+                if nm and nm.lower() != host_name().lower():
+                    name = nm
+            except Exception:
+                pass
         kind = "device"
         if 631 in ports or 9100 in ports or 515 in ports:
             kind = "printer"
-        elif ip == primary:
+        elif self_ip:
             kind = "nas"
         elif 8090 in ports:
             kind = "nas"
@@ -2218,9 +2304,9 @@ def lan_scan(force=False):
             kind = "gateway"
         return {"ip": ip, "mac": arp.get(ip, ""), "name": name or ip,
                 "hostname": name, "kind": kind, "ports": sorted(ports),
-                "vendor": oui_vendor(arp.get(ip, "")), "this": ip == primary}
+                "vendor": oui_vendor(arp.get(ip, "")), "this": self_ip}
     with ThreadPoolExecutor(24) as ex:
-        hosts = list(ex.map(build, sorted(alive, key=lambda x: int(x.rsplit(".", 1)[-1]))))
+        hosts = [h for h in ex.map(build, sorted(alive, key=lambda x: int(x.rsplit(".", 1)[-1]))) if h]
     for h in hosts:
         if h["this"]:
             h["name"] = host_name()
@@ -2229,12 +2315,11 @@ def lan_scan(force=False):
                 h["mac"] = local_mac() or ""
             if h["mac"] and not h["vendor"]:
                 h["vendor"] = oui_vendor(h["mac"])
-    norm_mac = lambda m: re.sub(r"[^0-9A-Fa-f]", "", str(m or "")).upper()
-    by_mac = {norm_mac(h["mac"]): h for h in hosts if h["mac"]}
+    by_mac = {_norm_mac(h["mac"]): h for h in hosts if h["mac"]}
     by_ip = {h["ip"]: h for h in hosts}
     for d in _pair_load().get("devices", []):
         name = re.sub(r"\s+", " ", str(d.get("name") or "")).strip() or "Android phone"
-        h = by_mac.get(norm_mac(d.get("mac"))) or by_ip.get(str(d.get("ip") or ""))
+        h = by_mac.get(_norm_mac(d.get("mac"))) or by_ip.get(str(d.get("ip") or ""))
         if h is None:
             ip = str(d.get("ip") or "")
             if not ip:
@@ -2253,8 +2338,48 @@ def lan_scan(force=False):
                 h["mac"] = d.get("mac")
     hosts.sort(key=lambda h: (int(h["ip"].rsplit(".", 1)[-1])
                               if h["ip"].count(".") == 3 and h["ip"].rsplit(".", 1)[-1].isdigit() else 999))
+    # Remember machines that answer the hub port; ones missing from this scan
+    # are returned as "offline" so the sidebar can show them with a red dot.
+    now = int(time.time())
+    mem = _lan_memory_load()
+    seen_keys = set()
+    online_ips = set()
+    for h in hosts:
+        if h.get("paired"):
+            continue
+        online_ips.add(h["ip"])
+        if h["this"] or h["kind"] not in ("pc", "nas", "file") or 8090 not in h["ports"]:
+            continue
+        key = _lan_host_key(h)
+        seen_keys.add(key)
+        mem[key] = {"key": key, "name": h["hostname"] or h["name"], "ip": h["ip"],
+                    "mac": h["mac"], "kind": h["kind"], "vendor": h["vendor"],
+                    "lastSeen": now}
+    local_macs = {_norm_mac(h["mac"]) for h in hosts if h["this"] and h["mac"]}
+    if not local_macs:
+        local_macs = {_norm_mac(local_mac())}
+    local_ips_now = set(ips) | {primary}
+    offline = []
+    for key, e in list(mem.items()):
+        if key in seen_keys:
+            continue
+        mac = _norm_mac(e.get("mac"))
+        ip = str(e.get("ip") or "")
+        if ip in local_ips_now or ip in online_ips or (mac and mac in local_macs):
+            mem.pop(key, None)
+            continue
+        if now - int(e.get("lastSeen") or 0) > 30 * 86400:
+            mem.pop(key, None)
+            continue
+        offline.append({"key": key, "name": e.get("name") or ip, "hostname": e.get("name") or "",
+                        "ip": ip, "mac": e.get("mac") or "", "kind": e.get("kind") or "pc",
+                        "vendor": e.get("vendor") or "", "lastSeen": int(e.get("lastSeen") or 0),
+                        "online": False})
+    offline.sort(key=lambda e: -e["lastSeen"])
+    if mem or LAN_HOSTS_FILE.exists():
+        _lan_memory_save(mem)
     data = {"subnet": subnet + ".0/24" if subnet else "",
-            "scanned": int(time.time()), "hosts": hosts}
+            "scanned": now, "hosts": hosts, "offline": offline}
     with _lan_lock:
         _lan_cache["ts"] = time.time()
         _lan_cache["data"] = data
@@ -5009,6 +5134,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._file(WEB / "vendor" / "qrcode.js", "application/javascript; charset=utf-8")
             elif path == "/api/pair":
                 self._json(pair_info())
+            elif path == "/api/whoami":
+                self._json({"ok": True, "host": host_name(), "hubPort": HUB_PORT})
             elif path == "/api/status":
                 self._json(status_payload())
             elif path == "/update.json":
