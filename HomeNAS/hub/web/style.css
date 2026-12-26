@@ -229,6 +229,13 @@ html[data-theme="light"] .machine.is-sel { background: rgba(34, 211, 238, 0.14);
 .drive.plain { grid-template-columns: 30px minmax(0, 1fr); grid-template-areas: "ico txt"; row-gap: 0; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); box-shadow: 0 0 0 4px rgba(107, 122, 141, 0.12); }
 .dot.on { background: var(--accent); box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.14), 0 0 12px rgba(52, 211, 153, 0.55); }
+.machine.is-offline { background: rgba(251, 113, 133, 0.07); border-color: rgba(251, 113, 133, 0.32); }
+.machine.is-offline:hover { background: rgba(251, 113, 133, 0.13); border-color: rgba(251, 113, 133, 0.5); }
+html[data-theme="light"] .machine.is-offline { background: rgba(225, 29, 72, 0.06); border-color: rgba(225, 29, 72, 0.3); }
+html[data-theme="light"] .machine.is-offline:hover { background: rgba(225, 29, 72, 0.11); border-color: rgba(225, 29, 72, 0.5); }
+.machine.is-offline .m-text b { color: var(--danger); }
+.machine.is-offline .m-text i { color: var(--danger); opacity: 0.8; }
+.dot.off { background: var(--danger); box-shadow: 0 0 0 4px rgba(251, 113, 133, 0.14), 0 0 12px rgba(251, 113, 133, 0.6); }
 .m-text, .d-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .m-text b, .d-text b { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-text i, .d-text i { font-style: normal; font-size: 10.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
