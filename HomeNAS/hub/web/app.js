@@ -573,14 +573,109 @@ function fmtUptime(sec) {
   return `${m}m`;
 }
 
+/* ---------------------------------------------------------------- glance */
+// Glance = the auto-generated project index from vikrang/project-catalog
+// (glance/ folder). It belongs to the catalog launcher and runs on RYZ5000 as
+// the app "glance-index" (public port 18099); HomeNAS only embeds it. The URL
+// is discovered when the tab opens instead of being hard-coded to one machine:
+//   1. this hub's own host :18099   (hub on RYZ5000 — LAN IP or MagicDNS)
+//   2. ryz5000:18099                (Tailscale MagicDNS)
+//   3. catalog-cloud:18099          (Oracle gateway alias, Tailscale)
+//   4. 127.0.0.1:8099               (local dev instance, this PC only)
+// When none answers, each candidate's catalog launcher (:8089) is asked to
+// start the app (/go/glance-index) and the probe is repeated for a few seconds.
+const GLANCE_APP = "glance-index";
+const GLANCE = { url: null, busy: false };
+function glanceCandidates() {
+  const h = location.hostname || "localhost";
+  const proto = location.protocol === "https:" ? "https:" : "http:";
+  const list = [`${proto}//${h}:18099`, "http://ryz5000:18099", "http://catalog-cloud:18099"];
+  if (h === "localhost" || h === "127.0.0.1") list.push("http://127.0.0.1:8099");
+  return list.filter((u, i) => list.indexOf(u) === i);
+}
+function glanceHost(url) {
+  return String(url || "").replace(/^https?:\/\//, "").replace(/\/$/, "");
+}
+function glancePing(url, ms = 2500) {
+  // no-cors: any HTTP answer resolves, a dead host / closed port rejects.
+  return new Promise(resolve => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => { try { ctl.abort(); } catch (e) { /* ignore */ } resolve(false); }, ms);
+    fetch(url, { mode: "no-cors", cache: "no-store", signal: ctl.signal })
+      .then(() => { clearTimeout(timer); resolve(true); })
+      .catch(() => { clearTimeout(timer); resolve(false); });
+  });
+}
+function glanceCatalogBase(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol + "//" + u.hostname + ":8089";
+  } catch (e) {
+    return null;
+  }
+}
+async function glanceEnsure(force = false) {
+  const frame = $("#glanceFrame");
+  if (!frame || GLANCE.busy) return;
+  if (GLANCE.url && !force) return;
+  GLANCE.busy = true;
+  const status = $("#glanceStatus");
+  const empty = $("#glanceEmpty");
+  const note = $("#glanceEmptyNote");
+  const open = $("#glanceOpen");
+  const setStatus = t => { if (status) status.textContent = t; };
+  setStatus("Locating Glance…");
+  if (empty) empty.hidden = true;
+  const cands = glanceCandidates();
+  const tried = [];
+  let found = null;
+  for (const url of cands) {
+    if (await glancePing(url + "/?probe=" + Date.now())) { found = url; break; }
+    tried.push(url);
+  }
+  // Not up yet: ask a reachable catalog launcher to start the app, then re-probe.
+  for (let n = 0; !found && n < tried.length; n++) {
+    const url = tried[n];
+    const base = glanceCatalogBase(url);
+    if (!base) continue;
+    if (!(await glancePing(base + "/api/health", 2000))) continue;
+    setStatus("Starting Glance via " + glanceHost(base) + " …");
+    try {
+      fetch(base + "/go/" + GLANCE_APP + "?t=" + Date.now(), { mode: "no-cors", cache: "no-store" }).catch(() => {});
+    } catch (e) { /* ignore */ }
+    for (let i = 0; i < 10 && !found; i++) {
+      await new Promise(r => setTimeout(r, 1200));
+      if (await glancePing(url + "/?probe=" + Date.now(), 1500)) found = url;
+    }
+    if (found) break;
+  }
+  GLANCE.busy = false;
+  if (!found) {
+    GLANCE.url = null;
+    try { frame.src = "about:blank"; } catch (e) { /* ignore */ }
+    setStatus("Not reachable");
+    if (note) note.textContent = "Tried " + tried.map(glanceHost).join(", ") + ".";
+    if (empty) empty.hidden = false;
+    return;
+  }
+  GLANCE.url = found;
+  if (open) open.href = found + "/";
+  setStatus("Served from " + glanceHost(found));
+  if (empty) empty.hidden = true;
+  const want = found + "/";
+  if (frame.getAttribute("src") !== want) frame.src = want;
+}
+
 /* ---------------------------------------------------------------- views */
-const VIEWS = ["home", "files", "twin", "media", "drives", "devices", "cameras", "printers", "tools", "install"];
+const VIEWS = ["home", "files", "twin", "media", "drives", "devices", "cameras", "printers", "glance", "tools", "install"];
 function setView(name, push = true) {
   if (!VIEWS.includes(name)) name = "home";
   if (state.camStage && name !== "cameras") closeCamStage();
   state.view = name;
   document.body.dataset.view = name;
   $$(".tab").forEach(t => t.classList.toggle("is-active", t.dataset.view === name));
+  // On narrow screens the tab strip scrolls sideways — keep the active tab in view.
+  if (push) { const at = $('.tab[data-view="' + name + '"]'); if (at && at.scrollIntoView) { const nav = at.closest(".tabs"); if (nav && nav.scrollWidth > nav.clientWidth) at.scrollIntoView({ inline: "center", block: "nearest" }); } }
   VIEWS.forEach(v => $("#view-" + v).classList.toggle("is-active", v === name));
   if (push) history.replaceState(null, "", "#" + name);
   localStorage.setItem("hn.view", name);
@@ -636,6 +731,7 @@ function setView(name, push = true) {
     renderPrinters();
     if (!state.printers) loadPrinters();
   }
+  if (name === "glance") glanceEnsure();
   if (name === "tools") {
     if (state.status) $("#toolHost").textContent = state.status.host || "this PC";
     renderSysinfo();
@@ -4094,6 +4190,19 @@ function bindEvents() {
   $("#tabs").addEventListener("click", e => {
     const t = e.target.closest(".tab");
     if (t) setView(t.dataset.view);
+  });
+  $("#glanceReload").addEventListener("click", () => {
+    if (GLANCE.url) {
+      $("#glanceFrame").src = GLANCE.url + "/?r=" + Date.now();
+      $("#glanceStatus").textContent = "Served from " + glanceHost(GLANCE.url);
+      $("#glanceEmpty").hidden = true;
+    } else {
+      glanceEnsure(true);
+    }
+  });
+  $("#glanceRetry").addEventListener("click", () => {
+    GLANCE.url = null;
+    glanceEnsure(true);
   });
   $$("[data-go]").forEach(b => b.addEventListener("click", () => setView(b.dataset.go)));
 

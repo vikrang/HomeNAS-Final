@@ -81,6 +81,7 @@
     <button class="tab" data-view="devices"><svg class="i"><use href="#i-power"/></svg><span>Devices</span></button>
     <button class="tab" data-view="cameras"><svg class="i"><use href="#i-camera"/></svg><span>Cameras</span></button>
     <button class="tab" data-view="printers"><svg class="i"><use href="#i-printer"/></svg><span>Printers</span></button>
+    <button class="tab" data-view="glance"><svg class="i"><use href="#i-grid"/></svg><span>Glance</span></button>
     <button class="tab" data-view="tools"><svg class="i"><use href="#i-wrench"/></svg><span>Tools</span></button>
     <button class="tab" data-view="install"><svg class="i"><use href="#i-install"/></svg><span>Install</span></button>
   </nav>
@@ -643,6 +644,31 @@
           <p class="fine">Test page and scanner actions run on the hub PC (<span id="printerHost">this PC</span>), because Windows owns the printer queue.</p>
         </article>
       </div>
+    </section>
+
+    <!-- ============================== GLANCE -->
+    <section class="view" id="view-glance">
+      <div class="view-head">
+        <div>
+          <h2 class="view-title">Glance — all projects</h2>
+          <p class="fine">Live index of every app registered in Project Catalog: running status, Open in a new tab, Restart / Stop, recently added. Glance runs on RYZ5000 as a catalog app (public port 18099) — this tab embeds it.</p>
+        </div>
+        <div class="mini-actions" style="margin:0;align-items:center">
+          <span class="fine" id="glanceStatus">Locating Glance…</span>
+          <button class="btn small" id="glanceReload" title="Reload Glance"><svg class="i"><use href="#i-refresh"/></svg> Reload</button>
+          <a class="btn small" id="glanceOpen" href="#" target="_blank" rel="noopener">Open in new tab &nearr;</a>
+        </div>
+      </div>
+      <div class="glance-wrap" id="glanceWrap">
+        <iframe id="glanceFrame" title="Glance project index"></iframe>
+        <div class="glance-empty" id="glanceEmpty" hidden>
+          <b>Glance is not answering right now</b>
+          <p class="fine" id="glanceEmptyNote">Tried —</p>
+          <p class="fine">Glance runs on RYZ5000 as the catalog app “Glance Index”. If RYZ5000 was just powered on, this tab asks the catalog launcher to start it; if the PC is off, wake it on the Devices tab (or just wait — the page retries on Reload / Try again).</p>
+          <div class="mini-actions" style="justify-content:center"><button class="btn small" id="glanceRetry"><svg class="i"><use href="#i-refresh"/></svg> Try again</button></div>
+        </div>
+      </div>
+      <p style="margin-top:12px;text-align:center;font-size:9px;opacity:.45;letter-spacing:.02em">git &middot; github.com/vikrang/project-catalog &middot; glance/</p>
     </section>
 
     <!-- ============================== TOOLS -->
