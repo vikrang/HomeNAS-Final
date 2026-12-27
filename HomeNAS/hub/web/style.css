@@ -1128,6 +1128,10 @@ html[data-theme="light"] .cmd-tree .cmd-node:hover { background: rgba(10, 30, 45
 
 /* ---------------------------------------------------------------- cameras */
 .camera-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+.cam-found { margin-bottom: 14px; }
+.cam-found .lan-list { margin-top: 8px; }
+.machine-cam .dot { background: var(--accent); }
+.dev-card-cam .dev-name .i { color: var(--accent); }
 .cam-card {
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm);
   overflow: hidden; display: flex; flex-direction: column; backdrop-filter: blur(16px);

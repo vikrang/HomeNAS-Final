@@ -2251,7 +2251,8 @@ def _nbt_name(ip):
     return ""
 
 
-PROBE_PORTS = (445, 3389, 631, 9100, 515, 8090, 80, 443)
+PROBE_PORTS = (445, 3389, 631, 9100, 515, 8090, 80, 443,
+               554, 8000, 37777, 34567)
 
 
 def _probe_ports(ip, timeout=0.3):
@@ -2412,6 +2413,104 @@ def _lan_host_key(h):
     return "mac:" + mac if mac else "ip:" + str(h.get("ip") or "")
 
 
+# ------------------------------------------------ CCTV cameras on the LAN
+# The LAN scan recognises cameras, DVRs and NVRs without logging in to them:
+# a camera-ish network vendor, the service ports CCTV gear listens on, or the
+# web page it serves (Dahua, Hikvision, Huawei-style IPC UIs, ...).
+CAMERA_PORTS = (554, 8000, 37777, 34567)
+CAMERA_VENDOR_NAMES = (
+    ("dahua", "Dahua"), ("hikvision", "Hikvision"), ("ezviz", "EZVIZ"),
+    ("imou", "Imou"), ("uniview", "Uniview"), ("reolink", "Reolink"),
+    ("amcrest", "Amcrest"), ("annke", "Annke"), ("swann", "Swann"),
+    ("lorex", "Lorex"), ("xiongmai", "Xiongmai"), ("tiandy", "Tiandy"),
+    ("jovision", "Jovision"), ("cp plus", "CP Plus"), ("cpplus", "CP Plus"),
+    ("vstarcam", "VStarcam"), ("wansview", "Wansview"), ("foscam", "Foscam"),
+    ("hanwha", "Hanwha"), ("wisenet", "Wisenet"), ("geovision", "GeoVision"),
+)
+CAMERA_HTTP_SIGS = (
+    # lower-cased page / header needles -> camera brand
+    (b"baseproj", "Dahua"),               # Dahua web UI ("WEB SERVICE")
+    (b"realmonitor", "Dahua"),            # Dahua RTSP/playback pages
+    (b"doc/page/login.asp", "Hikvision"),
+    (b"/isapi/", "Hikvision"),
+    (b"webpages/login.html", "IP camera"),  # Huawei / HiSilicon style IPC UI
+    (b"cloud_ui_newvi", "IP camera"),
+    (b"reolink", "Reolink"),
+    (b"uniview", "Uniview"),
+    (b"xiongmai", "Xiongmai"),
+)
+
+
+def _camera_vendor_brand(vendor):
+    low = str(vendor or "").lower()
+    for needle, name in CAMERA_VENDOR_NAMES:
+        if needle in low:
+            return name
+    return ""
+
+
+def _camera_http_peek(ip, path="/", timeout=1.0, limit=6000):
+    """Tiny GET against a LAN device; returns (status, headers_lower, body) or None."""
+    req = urllib.request.Request("http://%s%s" % (ip, path),
+                                 headers={"User-Agent": "HomeNAS-LAN-scan"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return int(getattr(r, "status", 200) or 200), str(r.headers or "").lower(), r.read(limit)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(limit)
+        except Exception:
+            body = b""
+        return int(e.code), str(e.headers or "").lower(), body or b""
+    except Exception:
+        return None
+
+
+def camera_probe(ip, ports, vendor=""):
+    """Work out whether a LAN host is a CCTV camera / DVR / NVR. Never logs in.
+    Returns {"brand", "via"} or None."""
+    ports = set(ports or ())
+    cam_ports = [p for p in CAMERA_PORTS if p in ports]
+    web = 80 in ports
+    brand = _camera_vendor_brand(vendor)
+    body = b""
+    page = _camera_http_peek(ip, "/") if web else None
+    if page:
+        _code, headers, body = page
+        if "uc-httpd" in headers:
+            return {"brand": brand or "Xiongmai", "via": "web page"}
+        lowb = body[:4000].lower()
+        for needle, name in CAMERA_HTTP_SIGS:
+            if needle in lowb:
+                return {"brand": brand or name, "via": "web page"}
+    # Unknown or empty web page: try the most common snapshot endpoints.
+    if web and (not page or len(body) < 500):
+        snap = _camera_http_peek(ip, "/cgi-bin/snapshot.cgi", timeout=0.9, limit=64)
+        if snap:
+            code, headers, _b = snap
+            if (code == 200 and "image/" in headers) or (code == 401 and "www-authenticate" in headers):
+                return {"brand": brand or "Dahua-compatible", "via": "snapshot.cgi"}
+        isapi = _camera_http_peek(ip, "/ISAPI/System/deviceInfo", timeout=0.9, limit=600)
+        if isapi:
+            code, headers, b2 = isapi
+            if (code == 401 and "www-authenticate" in headers) or \
+                    (code == 200 and b"deviceinfo" in b2[:600].lower()):
+                return {"brand": brand or "Hikvision", "via": "ISAPI"}
+    if brand:
+        return {"brand": brand, "via": "vendor"}
+    if 37777 in ports:
+        return {"brand": "Dahua-compatible", "via": "port 37777"}
+    if 34567 in ports:
+        return {"brand": "Xiongmai-compatible", "via": "port 34567"}
+    if not cam_ports:
+        return None
+    if web and page and len(body) >= 500:
+        return None  # a real web app on 80; RTSP/8000 alone is not enough
+    if 554 in ports or 8000 in ports:
+        return {"brand": "IP camera", "via": "port %d" % (554 if 554 in ports else 8000)}
+    return None
+
+
 def lan_scan(force=False):
     t0 = time.time()
     with _lan_lock:
@@ -2444,7 +2543,9 @@ def lan_scan(force=False):
                     name = nm
             except Exception:
                 pass
+        vendor = oui_vendor(arp.get(ip, ""))
         kind = "device"
+        cam = None
         if 631 in ports or 9100 in ports or 515 in ports:
             kind = "printer"
         elif self_ip:
@@ -2455,11 +2556,21 @@ def lan_scan(force=False):
             kind = "pc"
         elif 445 in ports or 139 in ports:
             kind = "file"
-        elif 80 in ports or 443 in ports:
-            kind = "gateway"
-        return {"ip": ip, "mac": arp.get(ip, ""), "name": name or ip,
+        else:
+            try:
+                cam = camera_probe(ip, ports, vendor)
+            except Exception:
+                cam = None
+            if cam:
+                kind = "camera"
+            elif 80 in ports or 443 in ports:
+                kind = "gateway"
+        host = {"ip": ip, "mac": arp.get(ip, ""), "name": name or ip,
                 "hostname": name, "kind": kind, "ports": sorted(ports),
-                "vendor": oui_vendor(arp.get(ip, "")), "this": self_ip}
+                "vendor": vendor, "this": self_ip}
+        if cam:
+            host["camera"] = cam
+        return host
     with ThreadPoolExecutor(24) as ex:
         hosts = [h for h in ex.map(build, sorted(alive, key=lambda x: int(x.rsplit(".", 1)[-1]))) if h]
     t_hosts = time.time()

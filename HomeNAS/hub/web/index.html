@@ -507,7 +507,7 @@
           <h2><svg class="i"><use href="#i-search"/></svg> IP scanner — devices on this LAN</h2>
           <button class="btn small" id="lanScanBtn"><svg class="i"><use href="#i-refresh"/></svg> Scan network</button>
         </div>
-        <p class="fine" id="lanHint">Finds PCs, phones, printers and routers with a fast ARP sweep, then checks common service ports. Nothing is changed on the network.</p>
+        <p class="fine" id="lanHint">Finds PCs, phones, printers, CCTV cameras and routers with a fast ARP sweep, then checks common service ports. Nothing is changed on the network.</p>
         <div id="lanList" class="lan-list"><p class="fine">Press “Scan network” to see every active device.</p></div>
       </article>
 
@@ -579,6 +579,7 @@
           <button class="btn small" id="cameraAddBtn"><svg class="i"><use href="#i-plus"/></svg> Add camera</button>
         </div>
       </div>
+      <div id="camFound"></div>
       <div id="cameraCards" class="camera-cards"></div>
       <article class="card" id="cameraFormCard" hidden>
         <div class="card-head">

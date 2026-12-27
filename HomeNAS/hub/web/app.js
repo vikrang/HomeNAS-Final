@@ -384,6 +384,14 @@ function renderMachines(st) {
       <span class="m-text"><b>${esc(label)}</b><i>Online · ${esc(h.ip)}${h.vendor ? " · " + esc(h.vendor) : ""}</i></span>
     </button>`);
   });
+  // CCTV cameras / DVRs found on the LAN — click opens the Cameras tab.
+  lanHosts.filter(h => h.kind === "camera" && h.ip && !h.this).forEach(h => {
+    const brand = (h.camera && h.camera.brand) || h.vendor || "IP camera";
+    rows.push(`<button class="machine machine-cam" data-cam-add-host="${esc(h.ip)}" title="CCTV camera on the LAN — open the Cameras tab">
+      <span class="dot on"></span>
+      <span class="m-text"><b>${esc(brand)}</b><i>Camera · ${esc(h.ip)}</i></span>
+    </button>`);
+  });
   offline.forEach(o => {
     const label = o.name || o.ip || "Machine";
     const when = o.lastSeen ? "Offline · last seen " + agoText(o.lastSeen) : "Offline";
@@ -620,6 +628,8 @@ function setView(name, push = true) {
   if (name === "cameras") {
     renderCameras();
     if (!state.cameras) loadCameras();
+    // LAN scan feeds the "Found on the LAN" list above the camera cards.
+    ensureLan().then(() => { if (state.view === "cameras") renderFoundCameras(); });
   }
   if (name === "printers") {
     if (state.status) $("#printerHost").textContent = state.status.host || "this PC";
@@ -1948,7 +1958,7 @@ async function toggleDlna() {
 }
 
 /* ---------------------------------------------------------------- lan scanner */
-const LAN_KIND = { printer: "printer", pc: "desktop", nas: "hdd", file: "folder", gateway: "cloud", device: "phone" };
+const LAN_KIND = { printer: "printer", pc: "desktop", nas: "hdd", file: "folder", gateway: "cloud", device: "phone", camera: "camera" };
 function sameMac(a, b) {
   return String(a || "").replace(/[^0-9a-f]/gi, "").toUpperCase() ===
          String(b || "").replace(/[^0-9a-f]/gi, "").toUpperCase();
@@ -2004,15 +2014,18 @@ function renderLan() {
     const match = wol.find(w => sameMac(w.mac, h.mac));
     const web = h.ports.includes(631) || h.ports.includes(80) || h.ports.includes(443) || h.ports.includes(8090);
     const make = (h.vendor || "").trim();
-    const kindLabel = make || h.kind;
+    const camBrand = (h.camera && h.camera.brand) || "";
+    const kindLabel = make || camBrand || h.kind;
+    const isCam = h.kind === "camera" && !h.this;
     return `<div class="lan-row${h.paired ? " is-paired" : ""}${h.away ? " is-away" : ""}">
       <span class="dot${h.away ? "" : " on"}"></span>
-      <span class="lan-name"><b>${esc(h.hostname || h.name)}${h.paired ? ` <span class="pair-tag">paired${h.away ? " · offline" : ""}</span>` : ""}</b><i>${esc(h.ip)}${h.mac ? " · " + esc(h.mac) : ""}</i></span>
+      <span class="lan-name"><b>${esc(h.hostname || h.name)}${h.paired ? ` <span class="pair-tag">paired${h.away ? " · offline" : ""}</span>` : ""}${h.camera && h.camera.brand ? ` <span class="pair-tag">${esc(h.camera.brand)}</span>` : ""}</b><i>${esc(h.ip)}${h.mac ? " · " + esc(h.mac) : ""}</i></span>
       <span class="lan-kind" title="${esc((make ? make + " · " : "") + h.kind)}">${svg(LAN_KIND[h.kind] || "phone")}<span class="lan-make">${esc(kindLabel)}</span></span>
       <span class="lan-ports">${h.ports.length ? h.ports.join(" · ") : "—"}</span>
       <span class="lan-act">
         ${h.this ? `<span class="fine">this PC</span>` : `
           ${match ? `<button class="btn small" data-wake="${esc(match.name)}">${svg("power")} Wake</button>` : ""}
+          ${isCam ? `<button class="btn small btn-primary" data-cam-add-host="${esc(h.ip)}" title="Add this camera in the Cameras tab">${svg("camera")} Cameras</button>` : ""}
           ${web ? `<a class="btn small" href="http://${esc(h.ip)}${h.ports.includes(631) && !h.ports.includes(80) ? ":631" : ""}" target="_blank" rel="noopener">Open</a>` : ""}
           <button class="btn small" data-copyip="${esc(h.ip)}">Copy IP</button>`}
       </span>
@@ -2023,6 +2036,7 @@ function renderLan() {
   if (state.status) renderPeer(state.status);
   if (state.status) renderDevices(state.status);
   if (state.status) renderMachines(state.status);
+  renderFoundCameras();
 }
 
 /* ---------------------------------------------------------------- tailscale */
@@ -2556,6 +2570,23 @@ function renderDevices(st) {
           : `<button class="btn small" disabled title="No MAC address known for this printer">${svg("power")} Wake</button>`}
         <a class="btn small" href="${esc(p.web || ("http://" + p.ip + "/"))}" target="_blank" rel="noopener" title="Open the printer's web admin page">${svg("home")} Web admin</a>
         <button class="btn small" data-copyip="${esc(p.ip)}">Copy IP</button>
+      </div>
+    </article>`);
+  });
+
+  ((state.lan && state.lan.hosts) || []).filter(h => h.kind === "camera" && h.ip && !h.this).forEach(h => {
+    const brand = (h.camera && h.camera.brand) || h.vendor || "IP camera";
+    const via = (h.camera && h.camera.via) || "";
+    cards.push(`<article class="dev-card dev-card-cam" title="CCTV camera / DVR found on this LAN">
+      <div class="dev-top">
+        <span class="dev-name">${svg("camera")}<b>${esc(brand)}</b></span>
+        <span class="state on">Online</span>
+      </div>
+      <span class="dev-meta"><span>${esc(h.ip)}</span> · CCTV camera${h.vendor && h.vendor.toLowerCase() !== brand.toLowerCase() ? " · " + esc(h.vendor) : ""}${via ? " · " + esc(via) : ""}</span>
+      <div class="dev-actions">
+        <button class="btn small btn-primary" data-cam-add-host="${esc(h.ip)}" title="Add this camera in the Cameras tab">${svg("camera")} Cameras</button>
+        <a class="btn small" href="http://${esc(h.ip)}/" target="_blank" rel="noopener" title="Open the camera's own web page">${svg("home")} Web admin</a>
+        <button class="btn small" data-copyip="${esc(h.ip)}">Copy IP</button>
       </div>
     </article>`);
   });
@@ -3726,9 +3757,61 @@ function startCamLoop(cam, img) {
   step();
 }
 
+function foundLanCameras() {
+  const hosts = (state.lan && state.lan.hosts) || [];
+  const have = new Set((state.cameras || []).map(c => String(c.host || "")));
+  return hosts.filter(h => h.kind === "camera" && h.ip && !h.this && !have.has(String(h.ip)));
+}
+
+function openCameraForHost(ip) {
+  if (state.view !== "cameras") setView("cameras");
+  openCameraForm(null);
+  $("#camHost").value = ip || "";
+  $("#camPort").value = 80;
+  $("#camName").value = "Camera";
+  const st = $("#camFormStatus");
+  if (st) st.textContent = "Enter the camera / DVR login, then press Find all channels.";
+  const u = $("#camUser");
+  if (u) u.focus();
+}
+
+function renderFoundCameras() {
+  const box = $("#camFound");
+  if (!box) return;
+  const found = foundLanCameras();
+  if (!found.length) { box.innerHTML = ""; return; }
+  box.innerHTML = `<article class="card cam-found">
+    <div class="card-head">
+      <h2>${svg("camera")} Found on the LAN</h2>
+      <button class="btn small" id="camFoundRescan">${svg("refresh")} Scan again</button>
+    </div>
+    <p class="fine">Cameras and DVRs answering on this network that are not in your list yet. Press <b>Add</b>, enter the login once, then <b>Find all channels</b>.</p>
+    <div class="lan-list">
+    ${found.map(h => {
+      const c = h.camera || {};
+      const brand = c.brand || h.vendor || "IP camera";
+      const sub = [h.ip, h.vendor && h.vendor.toLowerCase() !== brand.toLowerCase() ? h.vendor : ""].filter(Boolean).join(" · ");
+      return `<div class="lan-row">
+        <span class="dot on"></span>
+        <span class="lan-name"><b>${esc(brand)}</b><i>${esc(sub)}</i></span>
+        <span class="lan-kind" title="${esc((c.via || "camera") + " · CCTV camera")}">${svg("camera")}<span class="lan-make">${esc(c.via || "camera")}</span></span>
+        <span class="lan-ports">${(h.ports || []).join(" · ") || "—"}</span>
+        <span class="lan-act">
+          <button class="btn btn-primary small" data-cam-add-host="${esc(h.ip)}">${svg("plus")} Add</button>
+          <a class="btn small" href="http://${esc(h.ip)}/" target="_blank" rel="noopener">Web UI</a>
+        </span>
+      </div>`;
+    }).join("")}
+    </div>
+  </article>`;
+  const rs = $("#camFoundRescan");
+  if (rs) rs.addEventListener("click", () => scanLan(true));
+}
+
 function renderCameras() {
   const box = $("#cameraCards");
   if (!box) return;
+  renderFoundCameras();
   if (state.camStage) closeCamStage(true);
   stopCamTimers();
   const cams = state.cameras || [];
@@ -4047,6 +4130,8 @@ function bindEvents() {
   });
 
   $("#machineList").addEventListener("click", e => {
+    const camBtn = e.target.closest("[data-cam-add-host]");
+    if (camBtn) return openCameraForHost(camBtn.dataset.camAddHost);
     const ph = e.target.closest("[data-phone-pair]");
     if (ph) return explainPhoneFiles();
     const m = e.target.closest("[data-machine]");
@@ -4387,10 +4472,18 @@ function bindEvents() {
   if (lanBtn) lanBtn.addEventListener("click", () => scanLan(true));
   const lanList = $("#lanList");
   if (lanList) lanList.addEventListener("click", e => {
+    const cam = e.target.closest("[data-cam-add-host]");
+    if (cam) return openCameraForHost(cam.dataset.camAddHost);
     const w = e.target.closest("[data-wake]");
     if (w) return wakeDevice(w.dataset.wake);
     const c = e.target.closest("[data-copyip]");
     if (c) copyText(c.dataset.copyip);
+  });
+
+  const camFound = $("#camFound");
+  if (camFound) camFound.addEventListener("click", e => {
+    const cam = e.target.closest("[data-cam-add-host]");
+    if (cam) openCameraForHost(cam.dataset.camAddHost);
   });
 
   const pBtn = $("#printerScanBtn");
@@ -4561,6 +4654,8 @@ function bindEvents() {
     else toast("No other devices configured yet", true);
   });
   $("#deviceCards").addEventListener("click", async e => {
+    const cam = e.target.closest("[data-cam-add-host]");
+    if (cam) return openCameraForHost(cam.dataset.camAddHost);
     const w = e.target.closest("[data-wake]");
     if (w) return wakeDevice(w.dataset.wake);
     const wm = e.target.closest("[data-wake-mac]");
