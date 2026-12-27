@@ -48,7 +48,7 @@ from pathlib import Path
 
 import autoupdate  # hub/autoupdate.py - GitHub auto-update helpers
 
-VERSION = "3.5.1"
+VERSION = "3.5.2"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -2856,6 +2856,30 @@ def _auto_apply_worker(head):
                 _auto_job["busy"] = False
 
 
+def _stop_autostart_children():
+    """Stop the boot scripts this hub started (the next hub starts fresh ones)."""
+    for proc, _handle in list(_AUTOSTART_CHILDREN):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+    t0 = time.time()
+    for proc, handle in list(_AUTOSTART_CHILDREN):
+        try:
+            proc.wait(timeout=max(0.1, 3.0 - (time.time() - t0)))
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            handle.close()
+        except Exception:
+            pass
+    del _AUTOSTART_CHILDREN[:]
+
+
 def _hub_exit_for_update():
     try:
         with _CAM_PLAY_LOCK:
@@ -2865,6 +2889,10 @@ def _hub_exit_for_update():
                 cam_play_stop(cid)
             except Exception:
                 pass
+    except Exception:
+        pass
+    try:
+        _stop_autostart_children()
     except Exception:
         pass
     try:

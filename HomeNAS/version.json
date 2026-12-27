@@ -1,4 +1,4 @@
 {
- "version": "3.5.1",
- "notes": "Auto-update from GitHub: every hub checks main of vikrang/HomeNAS-Final every 6 hours, downloads the new build, swaps the code (data, config, Shares and devices.ini are never touched), restarts itself and rolls back if it does not come up. App updates card: Auto-update checkbox and Update now button. 3.5.1: update card refreshes itself after a restart. 3.5.0: auto-update. 3.4.5: boot scripts; 3.4.3: DVR recordings playback."
+ "version": "3.5.2",
+ "notes": "Auto-update from GitHub: every hub checks main of vikrang/HomeNAS-Final every 6 hours, downloads the new build, swaps the code (data, config, Shares and devices.ini are never touched), restarts itself and rolls back if it does not come up. App updates card: Auto-update checkbox and Update now button. 3.5.2: boot scripts are stopped before the restart so nothing runs twice. 3.5.1: update card refreshes itself after a restart. 3.5.0: auto-update. 3.4.5: boot scripts; 3.4.3: DVR recordings playback."
 }
