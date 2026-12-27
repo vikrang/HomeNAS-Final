@@ -2282,6 +2282,11 @@ function initInstall(st) {
 
 const UPDATE_HIDE = "hn.update.hide";
 
+function updateBusy(d) {
+  const a = (d && d.auto) || {};
+  return ["downloading", "extracting", "restarting"].indexOf(a.phase) >= 0;
+}
+
 async function checkUpdate(force = false) {
   let d;
   try {
@@ -2291,28 +2296,125 @@ async function checkUpdate(force = false) {
   }
   state.update = d;
   const ver = "v" + d.current;
+  const git = d.git || {};
+  const auto = d.auto || {};
+  const busy = updateBusy(d);
   if ($("#brandVer")) $("#brandVer").textContent = ver;
   if ($("#verBadge")) $("#verBadge").textContent = ver;
   if ($("#verLine")) $("#verLine").textContent = `This PC runs HomeNAS ${ver}.`;
+  const chkAuto = $("#autoUpdateChk");
+  if (chkAuto) chkAuto.checked = auto.enabled !== false;
   const banner = $("#updateBanner");
+  const canGit = !!(d.update && git.available);
+  if ($("#updateNowBtn")) {
+    $("#updateNowBtn").hidden = !canGit;
+    $("#updateNowBtn").disabled = busy;
+    $("#updateNowBtn").textContent = busy ? "Updating…" : "Update now";
+  }
   if ($("#getUpdateBtn")) {
-    $("#getUpdateBtn").hidden = !d.update || !d.zip;
+    $("#getUpdateBtn").hidden = !d.update || !d.zip || canGit;
     if (d.zip) $("#getUpdateBtn").href = d.zip;
   }
+  const buildLabel = git.available
+    ? `GitHub main ${git.short || ""}${git.message ? " (“" + git.message + "”)" : ""}`
+    : "";
   if ($("#verHint")) {
-    $("#verHint").textContent = d.update
-      ? `Newer build ${"v" + d.latest} found on ${d.source}. Download the ZIP, extract it over this folder (keep config and data), then restart HomeNAS.`
-      : `Up to date — this PC runs ${ver}. The newest copy running anywhere on your network becomes the update source for the others.`;
+    let hint;
+    if (busy) {
+      hint = `${auto.message || "Updating…"} The hub restarts itself in a moment; this page reloads when the new version is up.`;
+    } else if (canGit) {
+      hint = (git.version && git.version !== d.current)
+        ? `Newer build v${git.version} is on ${buildLabel}. Click Update now — HomeNAS downloads it, swaps the code (config, data, Shares and devices.ini stay) and restarts itself.`
+        : `A newer build is on ${buildLabel} (still version ${ver}). Click Update now — HomeNAS downloads it, swaps the code and restarts itself.`;
+    } else if (d.update) {
+      hint = `Newer build v${d.latest} found on ${d.source}. Download the ZIP, extract it over this folder (keep config and data), then restart HomeNAS.`;
+    } else if (auto.lastResult === "error" || auto.lastResult === "rolled-back") {
+      hint = `Auto-update problem: ${auto.error || "the update did not finish"}. This PC keeps running ${ver}; the next check will try again.`;
+    } else if (auto.lastResult === "applied" && auto.short) {
+      hint = `Up to date — this PC runs ${ver}, updated automatically from GitHub main (${auto.short}).`;
+    } else {
+      hint = `Up to date — this PC runs ${ver}${git.short ? " (GitHub main " + git.short + ")" : ""}. Auto-update checks GitHub every 6 hours.`;
+    }
+    $("#verHint").textContent = hint;
   }
   if (!banner) return;
-  const muted = localStorage.getItem(UPDATE_HIDE) === d.latest;
+  if (busy) banner.dataset.updating = "1";
+  else delete banner.dataset.updating;
+  const muteKey = d.key || d.latest;
+  const muted = localStorage.getItem(UPDATE_HIDE) === muteKey;
   if (d.update && !muted) {
-    $("#updateText").textContent =
-      `HomeNAS v${d.latest} is available from ${d.source} — this copy runs ${ver}. Download the ZIP, extract it over this folder (keep config and data), then restart.`;
-    $("#updateGet").href = d.zip || (d.url || "#");
+    const title = (git.version && git.version !== d.current) ? `HomeNAS v${git.version}` : "A newer HomeNAS build";
+    $("#updateText").textContent = canGit
+      ? `${title} is on GitHub main (${git.short || "main"}) — this copy runs ${ver}. Update now downloads it and restarts HomeNAS; config, data and Shares stay.`
+      : `HomeNAS v${d.latest} is available from ${d.source} — this copy runs ${ver}. Download the ZIP, extract it over this folder (keep config and data), then restart.`;
+    const link = $("#updateGet");
+    if (link) {
+      if (canGit) {
+        link.innerHTML = `<svg class="i"><use href="#i-refresh"/></svg> Update now`;
+        link.href = "#";
+        link.dataset.mode = "auto";
+        link.removeAttribute("target");
+      } else {
+        link.innerHTML = `<svg class="i"><use href="#i-download"/></svg> Download update`;
+        link.href = d.zip || (d.url || "#");
+        link.dataset.mode = "";
+        link.setAttribute("target", "_blank");
+        link.setAttribute("rel", "noopener");
+      }
+    }
+    banner.hidden = false;
+  } else if (busy) {
+    $("#updateText").textContent = `${auto.message || "Updating…"} — this page reloads when the new version is up.`;
     banner.hidden = false;
   } else {
     banner.hidden = true;
+  }
+}
+
+function watchHubRestart(startPid) {
+  let sawDown = false;
+  const t0 = Date.now();
+  const timer = setInterval(async () => {
+    if (Date.now() - t0 > 8 * 60 * 1000) { clearInterval(timer); return; }
+    try {
+      const r = await fetch("/api/status", { cache: "no-store" });
+      const st = await r.json();
+      if (st && st.ok && (sawDown || (startPid && st.hubPid && st.hubPid !== startPid))) {
+        clearInterval(timer);
+        location.reload();
+      }
+    } catch (e) {
+      sawDown = true;
+    }
+  }, 2000);
+}
+
+async function updateNow() {
+  if (state.updateBusy) return;
+  state.updateBusy = true;
+  const btn = $("#updateNowBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Updating…"; }
+  toast("Updating from GitHub — the hub restarts in a moment…");
+  try {
+    const r = await api("/api/update/apply", {});
+    if (r.upToDate) {
+      state.updateBusy = false;
+      toast(r.message || "Already on the live version");
+      checkUpdate(true);
+      return;
+    }
+    const banner = $("#updateBanner");
+    if (banner) {
+      banner.hidden = false;
+      $("#updateText").textContent = "Updating from GitHub — downloading the new build. The hub restarts in a moment; this page reloads when the new version is up.";
+    }
+    const cur = state.status || {};
+    watchHubRestart(cur.hubPid || 0);
+    setTimeout(() => { state.updateBusy = false; checkUpdate(true); }, 10000);
+  } catch (e) {
+    state.updateBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = "Update now"; }
+    toast(e.message || "Update failed", true);
   }
 }
 
@@ -4545,13 +4647,33 @@ function bindEvents() {
     await checkUpdate(true);
     chkUpd.disabled = false;
     toast(state.update && state.update.update
-      ? "Newer build v" + state.update.latest + " found on " + state.update.source
+      ? ((state.update.git || {}).available
+          ? "GitHub main has a newer build (" + ((state.update.git || {}).short || "main") + ")"
+          : "Newer build v" + state.update.latest + " found on " + state.update.source)
       : "You are running the newest build");
   });
   const updLater = $("#updateLater");
   if (updLater) updLater.addEventListener("click", () => {
-    if (state.update) localStorage.setItem(UPDATE_HIDE, state.update.latest);
+    if (state.update) localStorage.setItem(UPDATE_HIDE, state.update.key || state.update.latest);
     $("#updateBanner").hidden = true;
+  });
+  const updNow = $("#updateNowBtn");
+  if (updNow) updNow.addEventListener("click", updateNow);
+  const updGet = $("#updateGet");
+  if (updGet) updGet.addEventListener("click", e => {
+    if (e.currentTarget.dataset.mode === "auto") { e.preventDefault(); updateNow(); }
+  });
+  const autoChk = $("#autoUpdateChk");
+  if (autoChk) autoChk.addEventListener("change", async e => {
+    const on = e.target.checked;
+    try {
+      await api("/api/update/auto", { enabled: on });
+      toast(on ? "Auto-update is on — this hub updates itself from GitHub" : "Auto-update is off — updates are manual now");
+      checkUpdate(false);
+    } catch (err) {
+      e.target.checked = !on;
+      toast(err.message || "Could not change auto-update", true);
+    }
   });
 
   $("#driveCards").addEventListener("click", async e => {

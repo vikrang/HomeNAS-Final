@@ -1,4 +1,4 @@
 {
- "version": "3.4.5",
- "notes": "Boot scripts: the hub starts every *.py in scripts/autostart_py/ (and any paths listed in scripts/autostart_scripts.txt) when it starts, so they come up with the boot task. Each script logs to data/logs/. 3.4.4 keeps devices.ini and the config files on every start; 3.4.3 added DVR recordings playback."
+ "version": "3.5.0",
+ "notes": "Auto-update from GitHub: every hub checks main of vikrang/HomeNAS-Final every 6 hours, downloads the new build, swaps the code (data, config, Shares and devices.ini are never touched), restarts itself and rolls back if it does not come up. App updates card: Auto-update checkbox and Update now button. 3.4.5: boot scripts; 3.4.3: DVR recordings playback."
 }

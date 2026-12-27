@@ -764,8 +764,14 @@
         <div class="card-head"><h2>App updates</h2><span class="badge" id="verBadge">v2.4</span></div>
         <p class="fine" id="verLine">This PC runs HomeNAS v2.4.</p>
         <p class="fine" id="verHint">The newest copy running anywhere on your network becomes the update source for the others. Backups live at github.com/vikrang/HomeNAS-Final.</p>
+        <p class="fine" id="autoUpdateLine">Auto-update checks github.com/vikrang/HomeNAS-Final (main) every 6 hours and restarts into the newest build. Config, data, Shares and devices.ini are kept.</p>
         <div class="mini-actions">
+          <label class="fine" style="display:flex;align-items:center;gap:8px;cursor:pointer;white-space:nowrap">
+            <input type="checkbox" id="autoUpdateChk" style="width:16px;height:16px;accent-color:var(--accent-2)">
+            Auto-update from GitHub
+          </label>
           <button class="btn small" id="checkUpdateBtn">Check for updates</button>
+          <button class="btn small btn-primary" id="updateNowBtn" hidden>Update now</button>
           <a class="btn small btn-primary" id="getUpdateBtn" href="#" target="_blank" rel="noopener" hidden>Download update</a>
         </div>
       </article>

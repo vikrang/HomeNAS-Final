@@ -46,7 +46,9 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "3.4.5"
+import autoupdate  # hub/autoupdate.py - GitHub auto-update helpers
+
+VERSION = "3.5.0"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -1660,6 +1662,7 @@ def status_payload():
         "ok": True,
         "version": VERSION,
         "host": host_name(),
+        "hubPid": os.getpid(),
         "platform": "windows" if IS_WIN else "linux",
         "os": platform.system() + " " + platform.release(),
         "uptime": uptime_seconds(),
@@ -2718,13 +2721,159 @@ def update_check(force=False):
                 for cand in ex.map(probe, hosts):
                     if cand and _ver_tuple(cand["version"]) > _ver_tuple(best["version"]):
                         best = cand
-        data = {"ok": True, "current": VERSION, "latest": best["version"],
-                "update": _ver_tuple(best["version"]) > _ver_tuple(VERSION),
-                "source": best["label"], "url": best["url"], "zip": best["zip"],
+        # Git check: the newest commit on GitHub main is the live build.
+        git = {"ok": False, "available": False, "sha": "", "short": "", "version": "",
+               "date": "", "message": "", "checked": 0, "error": ""}
+        try:
+            g = autoupdate.check(force)
+            head = g.get("head") or {}
+            git = {"ok": bool(g.get("ok")), "available": bool(g.get("available")),
+                   "sha": head.get("sha") or "", "short": (head.get("sha") or "")[:7],
+                   "version": head.get("version") or "", "date": head.get("date") or "",
+                   "message": head.get("message") or "", "checked": g.get("checked") or 0,
+                   "error": g.get("error") or ""}
+        except Exception as e:
+            git["error"] = str(e) or e.__class__.__name__
+        source, url, zip_url = best["label"], best["url"], best["zip"]
+        latest = best["version"]
+        if git["available"]:
+            hv = git["version"]
+            if hv and _ver_tuple(hv) > _ver_tuple(latest):
+                latest = hv
+            source = "GitHub main"
+            url = "https://github.com/vikrang/HomeNAS-Final/commits/main"
+            zip_url = ""
+        update = _ver_tuple(latest) > _ver_tuple(VERSION) or git["available"]
+        key = ("git-" + git["sha"]) if (git["available"] and git["sha"]) else latest
+        data = {"ok": True, "current": VERSION, "latest": latest,
+                "update": update, "source": source, "url": url, "zip": zip_url,
+                "key": key, "git": git, "auto": autoupdate.state_view(),
                 "checked": int(now)}
         _update_cache["ts"] = now
         _update_cache["data"] = data
         return data
+
+
+# ---------------------------------------------------------------- auto update
+# Every hub checks GitHub main (vikrang/HomeNAS-Final) every few hours and
+# updates itself: download tarball -> stage -> hub exits -> hub/autoupdate.py
+# swaps the files (never data/, config/, Shares/, devices.ini), starts the
+# hub again and rolls back if it does not come up.
+AUTO_CHECK_EVERY = 6 * 3600
+_auto_job = {"busy": False}
+_auto_job_lock = threading.Lock()
+
+
+def auto_update_status():
+    try:
+        return autoupdate.state_view()
+    except Exception as e:
+        return {"enabled": False, "error": str(e)}
+
+
+def auto_update_set(enabled):
+    autoupdate.set_enabled(bool(enabled))
+    log("auto-update %s" % ("enabled" if enabled else "disabled"))
+    _update_cache["ts"] = 0
+    return autoupdate.state_view()
+
+
+def auto_update_apply(head=None):
+    """Start downloading + restarting into GitHub main; answers at once."""
+    with _auto_job_lock:
+        if _auto_job["busy"]:
+            return {"ok": True, "busy": True, "message": "An update is already running"}
+        _auto_job["busy"] = True
+    try:
+        if head is None:
+            head = autoupdate.fetch_head()
+        if not head.get("ok"):
+            raise RuntimeError(head.get("error") or "GitHub did not answer")
+        st = autoupdate.state_load()
+        if head.get("sha") and st.get("sha") == head["sha"]:
+            with _auto_job_lock:
+                _auto_job["busy"] = False
+            return {"ok": True, "upToDate": True,
+                    "message": "Already on the live version (v%s, %s)"
+                               % (VERSION, head["sha"][:7])}
+        threading.Thread(target=_auto_apply_worker, args=(head,), daemon=True,
+                         name="auto-update-apply").start()
+        return {"ok": True, "started": True, "sha": head.get("sha") or "",
+                "message": "Downloading the live build from GitHub…"}
+    except Exception as e:
+        with _auto_job_lock:
+            _auto_job["busy"] = False
+        return {"ok": False, "error": str(e) or e.__class__.__name__}
+
+
+def _auto_apply_worker(head):
+    ok = False
+    try:
+        sha = head.get("sha") or ""
+        ref = sha or "main"
+        autoupdate.set_phase("downloading", "Downloading the live build from GitHub…")
+        log("auto-update: downloading %s" % (sha[:12] or "main"))
+        stage = autoupdate.download_and_stage(ref)
+        plan = {"sha": sha, "ref": ref, "version": stage.get("version") or "",
+                "stage": str(stage["dir"]), "port": HUB_PORT, "pid": os.getpid(),
+                "root": str(ROOT), "oldSha": autoupdate.state_load().get("sha") or "",
+                "oldVersion": VERSION, "created": int(time.time())}
+        autoupdate.write_plan(plan)
+        autoupdate.set_phase("restarting", "Restarting into the new version…")
+        autoupdate.spawn_runner(autoupdate.PLAN)
+        log("auto-update: runner started, hub %d exits for %s"
+            % (os.getpid(), sha[:12] or "main"))
+        ok = True
+        time.sleep(1.5)
+        _hub_exit_for_update()
+    except Exception as e:
+        log("auto-update failed: %r" % e)
+        try:
+            autoupdate.fail("update failed: %s" % e)
+        except Exception:
+            pass
+    finally:
+        if not ok:
+            with _auto_job_lock:
+                _auto_job["busy"] = False
+
+
+def _hub_exit_for_update():
+    try:
+        with _CAM_PLAY_LOCK:
+            ids = list(_CAM_PLAY)
+        for cid in ids:
+            try:
+                cam_play_stop(cid)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(0)
+
+
+def auto_update_loop():
+    """Background thread: check GitHub main every AUTO_CHECK_EVERY seconds."""
+    time.sleep(25)  # let the hub settle after starting
+    while True:
+        try:
+            st = autoupdate.state_load()
+            if st.get("enabled", True):
+                g = autoupdate.check(force=True)
+                head = g.get("head") or {}
+                if g.get("ok") and g.get("available"):
+                    log("auto-update: GitHub main has a newer build (%s)"
+                        % ((head.get("sha") or "")[:7] or head.get("version") or "?"))
+                    auto_update_apply(head)
+        except Exception as e:
+            log("auto-update check failed: %r" % e)
+        time.sleep(AUTO_CHECK_EVERY)
+
 
 
 # ---------------------------------------------------------------- printers
@@ -6074,6 +6223,12 @@ class Handler(BaseHTTPRequestHandler):
                 log("expose-all drives %s" % ("on" if on else "off"))
                 self._json({"ok": True, "exposeAll": on,
                             "sources": read_sources()})
+            elif path == "/api/update/auto":
+                auto = auto_update_set(bool(data.get("enabled")))
+                self._json({"ok": True, "auto": auto, "update": update_check(force=True)})
+            elif path == "/api/update/apply":
+                r = auto_update_apply()
+                self._json(r, 200 if r.get("ok") else 502)
             elif path == "/api/server/restart":
                 ok, msg = restart_engine()
                 self._json({"ok": ok, "message": msg})
@@ -6140,6 +6295,10 @@ def main():
         log("hub already running? %r" % e)
         return 0
     log("hub listening on %d" % args.port)
+    try:
+        threading.Thread(target=auto_update_loop, daemon=True, name="auto-update").start()
+    except Exception as e:
+        log("auto-update thread failed: %r" % e)
     try:
         start_dlna()
     except Exception as e:

@@ -1,5 +1,5 @@
 /* HomeNAS service worker: offline shell + Android share-sheet uploads. */
-const CACHE = "hn-shell-v9";
+const CACHE = "hn-shell-v10";
 const SHELL = [
   "/", "/index.html", "/app.js", "/style.css", "/favicon.svg",
   "/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
