@@ -3796,6 +3796,9 @@ function openCamPlay(c) {
   $("#cpTime").value = d.time;
   $("#cpStatus").textContent = "";
   $("#cpList").innerHTML = "";
+  $("#cpActivity").hidden = true;
+  $("#cpActInfo").textContent = "";
+  $("#cpActChips").innerHTML = "";
   const dlg = $("#camPlayDialog");
   if (!dlg.open) dlg.showModal();
   loadCamRecords();
@@ -3815,6 +3818,57 @@ function camPlayStop() {
   v.hidden = true;
 }
 
+/* Activity windows the hub recorded from the DVR's motion events. */
+async function loadCamActivity(c, day) {
+  const box = $("#cpActivity");
+  const info = $("#cpActInfo");
+  const chips = $("#cpActChips");
+  box.hidden = false;
+  info.textContent = "Reading motion events…";
+  info.title = "";
+  chips.innerHTML = "";
+  let r;
+  try {
+    r = await api("/api/cameras/events?id=" + enc(c.id) + "&date=" + enc(day));
+  } catch (e) {
+    if (state.camPlay === c) info.textContent = "Motion events unavailable: " + e.message;
+    return;
+  }
+  if (state.camPlay !== c || $("#cpDate").value !== day) return;
+  const evs = r.events || [];
+  const live = r.live || {};
+  const parts = [];
+  if (evs.length) {
+    const total = evs.reduce((a, e) => a + (e.n || 1), 0);
+    parts.push(`${evs.length} activity window${evs.length === 1 ? "" : "s"} · ${total} motion event${total === 1 ? "" : "s"} — click one to watch`);
+  } else {
+    parts.push("No motion recorded for " + day);
+  }
+  if (day === r.today) {
+    if (live.connected) parts.push("motion sensor live");
+    else if (live.error) parts.push("motion sensor not connected");
+    else parts.push("motion sensor starting…");
+  } else if (evs.length) {
+    parts.push("kept " + (r.keepDays || 30) + " days");
+  }
+  info.textContent = parts.join(" · ");
+  info.title = live.error || "";
+  chips.innerHTML = evs.map(ev => {
+    const single = (ev.end - ev.start) < 60;
+    const label = single ? ev.from : ev.from.slice(0, 5) + "–" + ev.to.slice(0, 5);
+    const n = ev.n || 1;
+    const title = (ev.kind === "person" ? "People / vehicle motion" : "Motion") + " " + ev.from + " – " + ev.to
+      + " (" + n + " event" + (n === 1 ? "" : "s") + ") — click to play from " + ev.at.slice(0, 5);
+    return `<button type="button" class="camplay-chip${ev.kind === "person" ? " is-person" : ""}" data-cp-at="${esc(ev.at)}" title="${esc(title)}">
+      <span>${esc(label)}</span>${n > 1 ? `<span class="camplay-chip-n">×${n}</span>` : ""}</button>`;
+  }).join("");
+}
+
+function playCamActivity(at) {
+  if (!at) return;
+  playCamRecording(null, at);
+}
+
 async function loadCamRecords() {
   const c = state.camPlay;
   if (!c) return;
@@ -3823,6 +3877,7 @@ async function loadCamRecords() {
   const day = $("#cpDate").value || camPlayDefaults().date;
   st.textContent = "Reading the DVR's recording list…";
   box.innerHTML = "";
+  loadCamActivity(c, day);
   try {
     const r = await api("/api/cameras/recordings?id=" + enc(c.id) + "&date=" + enc(day));
     if (state.camPlay !== c) return;
@@ -3843,7 +3898,7 @@ async function loadCamRecords() {
   }
 }
 
-function playCamRecording(atStart) {
+function playCamRecording(atStart, atTime) {
   const c = state.camPlay;
   if (!c) return;
   let day = $("#cpDate").value;
@@ -3853,6 +3908,9 @@ function playCamRecording(atStart) {
     time = atStart.slice(11, 16);
     $("#cpDate").value = day;
     $("#cpTime").value = time;
+  } else if (atTime) {
+    time = atTime.length === 5 ? atTime + ":00" : atTime;
+    $("#cpTime").value = time.slice(0, 5);
   }
   if (!day) { toast("Pick a day first", true); return; }
   const start = day + " " + (time.length === 5 ? time + ":00" : time);
@@ -4243,6 +4301,10 @@ function bindEvents() {
   $("#cpList").addEventListener("click", e => {
     const row = e.target.closest("[data-cp-start]");
     if (row) playCamRecording(row.dataset.cpStart);
+  });
+  $("#cpActChips").addEventListener("click", e => {
+    const chip = e.target.closest("[data-cp-at]");
+    if (chip) playCamActivity(chip.dataset.cpAt);
   });
   $("#camPlayDialog").addEventListener("close", () => {
     state.camPlay = null;

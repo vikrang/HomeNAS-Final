@@ -48,7 +48,7 @@ from pathlib import Path
 
 import autoupdate  # hub/autoupdate.py - GitHub auto-update helpers
 
-VERSION = "3.5.2"
+VERSION = "3.6.0"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -5093,6 +5093,239 @@ def cam_play_start(cam, start_str, minutes):
     return sess
 
 
+# ------------------------------------------------------ camera activity events
+# DVRs/NVRs push motion events on their event stream (eventManager.cgi attach).
+# The hub keeps one listener per DVR running while the hub runs, merges the
+# events of each camera into short activity windows and stores them per day in
+# data/cam_events/YYYY-MM-DD.json (going forward only - the DVR keeps no usable
+# history over HTTP). The Playback dialog lists the windows for the chosen day
+# and jumps to the footage with one click.
+CAM_EVENT_DIR = DATA / "cam_events"
+CAM_EVENT_KEEP_DAYS = 30
+CAM_EVENT_GAP = 45          # events on one camera closer than this are one window
+CAM_EVENT_LEAD = 30         # play from this many seconds before the first event
+CAM_EVENT_CODES = "SmartMotionDetect,VideoMotion"
+
+_cam_ev_lock = threading.Lock()
+_cam_ev_live = {}           # device key -> {connected, since, error, lastEvent, events}
+_cam_ev_live_lock = threading.Lock()
+_cam_ev_threads = {}        # device key -> {thread, stop, sig}
+
+
+def cam_events_path(day):
+    return CAM_EVENT_DIR / ("%s.json" % day)
+
+
+def cam_events_load(day):
+    try:
+        raw = json.loads(cam_events_path(day).read_text("utf-8"))
+    except Exception:
+        return {"date": day, "windows": {}}
+    wins = raw.get("windows") if isinstance(raw, dict) else None
+    return {"date": day, "windows": wins if isinstance(wins, dict) else {}}
+
+
+def cam_events_save(day, doc):
+    try:
+        CAM_EVENT_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = cam_events_path(day).with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, separators=(",", ":")), "utf-8")
+        os.replace(tmp, cam_events_path(day))
+    except OSError as e:
+        log("camera activity save failed: %r" % e)
+
+
+def cam_event_record(cam_id, kind="motion", when=None):
+    """Add one motion event to that camera's activity for the day."""
+    when = time.time() if when is None else float(when)
+    day = time.strftime("%Y-%m-%d", time.localtime(when))
+    t = int(when)
+    with _cam_ev_lock:
+        doc = cam_events_load(day)
+        wins = doc["windows"].setdefault(cam_id, [])
+        if wins and 0 <= t - int(wins[-1].get("e") or 0) <= CAM_EVENT_GAP:
+            w = wins[-1]
+            w["e"] = max(int(w.get("e") or t), t)
+            w["n"] = int(w.get("n") or 0) + 1
+            if kind == "person":
+                w["k"] = "person"
+        else:
+            wins.append({"s": t, "e": t, "n": 1, "k": kind})
+        cam_events_save(day, doc)
+
+
+def cam_events_day(cam_id, day):
+    """Activity windows of one camera on one day, oldest first."""
+    with _cam_ev_lock:
+        wins = cam_events_load(day)["windows"].get(cam_id) or []
+    out = []
+    for w in wins:
+        try:
+            s = int(w.get("s") or 0)
+            e = int(w.get("e") or s)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if s <= 0:
+            continue
+        e = max(s, e)
+        lead = s - CAM_EVENT_LEAD  # the footage captures what led up to the event
+        if time.strftime("%Y-%m-%d", time.localtime(lead)) != day:
+            lead = s
+        out.append({"start": s, "end": e, "n": max(1, int(w.get("n") or 1)),
+                    "kind": w.get("k") or "motion",
+                    "from": time.strftime("%H:%M:%S", time.localtime(s)),
+                    "to": time.strftime("%H:%M:%S", time.localtime(e)),
+                    "at": time.strftime("%H:%M:%S", time.localtime(lead))})
+    out.sort(key=lambda x: x["start"])
+    return out
+
+
+def cam_events_prune():
+    try:
+        cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - CAM_EVENT_KEEP_DAYS * 86400))
+        for f in CAM_EVENT_DIR.glob("*.json"):
+            if re.match(r"^\d{4}-\d{2}-\d{2}\.json$", f.name) and f.name[:10] < cutoff:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def cam_event_parse(line):
+    """'Code=VideoMotion;action=Stop;index=1;data={...}' -> dict or None."""
+    m = re.match(r"^Code=(\w+);action=(\w+);index=(\d+)", (line or "").strip())
+    if not m:
+        return None
+    code = m.group(1)
+    return {"code": code, "action": m.group(2), "index": int(m.group(3)),
+            "kind": "person" if code.lower().startswith("smartmotion") else "motion"}
+
+
+def cam_event_cam_for(cams, index):
+    """DVR event streams number channels from 0: index 0 is channel 1."""
+    for c in cams:
+        if int(c.get("channel") or 0) == index + 1:
+            return c
+    for c in cams:
+        if index >= 1 and int(c.get("channel") or 0) == index:
+            return c
+    return None
+
+
+def _cam_ev_live_set(key, **kw):
+    with _cam_ev_live_lock:
+        ent = _cam_ev_live.setdefault(key, {"connected": False, "since": 0, "error": "",
+                                            "lastEvent": 0, "events": 0})
+        ent.update(kw)
+
+
+def cam_event_stream_once(cams, key, stop):
+    """Read one DVR's event stream until it drops or stop is set."""
+    head = cams[0]
+    path = "/cgi-bin/eventManager.cgi?action=attach&codes=[%s]&heartbeat=5" % CAM_EVENT_CODES
+    req = urllib.request.Request("http://%s:%d%s" % (head["host"], head["port"], path))
+    req.add_header("User-Agent", "HomeNAS/%s" % VERSION)
+    up = camera_opener(head).open(req, timeout=15)
+    _cam_ev_live_set(key, connected=True, since=int(time.time()), error="")
+    buf = b""
+    try:
+        while not stop.is_set():
+            try:
+                chunk = up.read1(4096)
+            except (socket.timeout, TimeoutError):
+                break  # heartbeats stopped: reconnect
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                ev = cam_event_parse(raw.decode("utf-8", "replace"))
+                if not ev:
+                    continue
+                cam = cam_event_cam_for(cams, ev["index"])
+                if not cam:
+                    continue
+                cam_event_record(cam["id"], ev["kind"])
+                with _cam_ev_live_lock:
+                    ent = _cam_ev_live.setdefault(key, {"connected": True, "since": 0, "error": "",
+                                                        "lastEvent": 0, "events": 0})
+                    ent["lastEvent"] = int(time.time())
+                    ent["events"] = int(ent.get("events") or 0) + 1
+            if len(buf) > 262144:
+                buf = b""
+    finally:
+        try:
+            up.close()
+        except Exception:
+            pass
+
+
+def cam_event_worker(cams, key, stop):
+    delay = 3.0
+    last_err, last_log = None, 0.0
+    while not stop.is_set():
+        t0 = time.time()
+        err = ""
+        try:
+            cam_event_stream_once(cams, key, stop)
+            err = "event stream closed by the DVR"
+        except Exception as e:
+            err = str(e) or e.__class__.__name__
+        if stop.is_set():
+            break
+        _cam_ev_live_set(key, connected=False, error=err)
+        if err != last_err or time.time() - last_log > 600:
+            log("camera activity %s: %s" % (key, err))
+            last_err, last_log = err, time.time()
+        if time.time() - t0 > 20:
+            delay = 3.0
+        stop.wait(delay)
+        delay = min(30.0, delay * 2)
+
+
+def cam_event_groups(cams):
+    """Cameras that share one DVR (same host, port and login)."""
+    groups = {}
+    for c in cams:
+        key = "%s:%d|%s" % (c["host"], c["port"], c["user"])
+        groups.setdefault(key, []).append(c)
+    return {k: sorted(v, key=lambda c: int(c.get("channel") or 1)) for k, v in groups.items()}
+
+
+def cam_event_refresh():
+    """Start/stop one listener per DVR the camera list points at."""
+    groups = cam_event_groups(cameras_load())
+    for key in list(_cam_ev_threads):
+        if key not in groups:
+            _cam_ev_threads[key]["stop"].set()
+            del _cam_ev_threads[key]
+    for key, cams in groups.items():
+        sig = tuple((c["id"], c["channel"], c["host"], c["port"], c["user"], c["password"]) for c in cams)
+        cur = _cam_ev_threads.get(key)
+        if cur and cur["sig"] == sig:
+            continue
+        if cur:
+            cur["stop"].set()
+        stop = threading.Event()
+        t = threading.Thread(target=cam_event_worker, args=(cams, key, stop), daemon=True,
+                             name="cam-events-" + key)
+        _cam_ev_threads[key] = {"thread": t, "stop": stop, "sig": sig}
+        t.start()
+
+
+def cam_event_loop(every=15.0):
+    cam_events_prune()
+    log("camera activity listener started (codes=%s)" % CAM_EVENT_CODES)
+    while True:
+        try:
+            cam_event_refresh()
+        except Exception as e:
+            log("camera activity refresh failed: %r" % e)
+        time.sleep(every)
+
+
 # ---------------------------------------------------------------- windows tools
 
 TOOLS = {
@@ -5565,6 +5798,26 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             cam_play_stop(cam["id"])
 
+    def _camera_events(self):
+        cam = self._camera_by_id()
+        if not cam:
+            self._json({"ok": False, "error": "camera not found"}, 404)
+            return
+        day = (self._query().get("date") or [""])[0].strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+            day = time.strftime("%Y-%m-%d")
+        key = "%s:%d|%s" % (cam["host"], cam["port"], cam["user"])
+        with _cam_ev_live_lock:
+            ent = dict(_cam_ev_live.get(key) or {})
+        live = {"connected": bool(ent.get("connected")),
+                "since": int(ent.get("since") or 0),
+                "error": ent.get("error") or "",
+                "lastEvent": int(ent.get("lastEvent") or 0),
+                "events": int(ent.get("events") or 0)}
+        self._json({"ok": True, "date": day, "events": cam_events_day(cam["id"], day),
+                    "live": live, "today": time.strftime("%Y-%m-%d"),
+                    "keepDays": CAM_EVENT_KEEP_DAYS, "gap": CAM_EVENT_GAP})
+
     def do_HEAD(self):
         path = self.path.split("?")[0]
         if path == "/dlna/media":
@@ -5777,6 +6030,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._camera_stream()
             elif path == "/api/cameras/recordings":
                 self._camera_recordings()
+            elif path == "/api/cameras/events":
+                self._camera_events()
             elif path == "/api/cameras/playback":
                 self._camera_playback()
             elif path == "/api/phone":
@@ -6353,6 +6608,10 @@ def main():
         threading.Thread(target=auto_update_loop, daemon=True, name="auto-update").start()
     except Exception as e:
         log("auto-update thread failed: %r" % e)
+    try:
+        threading.Thread(target=cam_event_loop, daemon=True, name="cam-events").start()
+    except Exception as e:
+        log("camera activity thread failed: %r" % e)
     try:
         start_dlna()
     except Exception as e:

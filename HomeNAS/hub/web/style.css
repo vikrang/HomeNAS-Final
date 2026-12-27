@@ -1183,6 +1183,20 @@ html[data-theme="light"] .camplay-row { background: rgba(255, 255, 255, 0.6); }
   border-radius: 12px; background: #000; border: 1px solid var(--line-soft);
 }
 .camplay-video[hidden] { display: none; }
+.camplay-act { display: grid; gap: 6px; }
+.camplay-act[hidden] { display: none; }
+.camplay-act-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.camplay-act-head b { font-size: 12px; }
+.camplay-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 96px; overflow: auto; }
+.camplay-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--line-soft); background: rgba(255, 255, 255, 0.03); color: var(--text);
+  font: inherit; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+html[data-theme="light"] .camplay-chip { background: rgba(255, 255, 255, 0.6); }
+.camplay-chip:hover { border-color: var(--accent); color: var(--accent); }
+.camplay-chip.is-person { border-color: var(--accent); }
+.camplay-chip-n { font-size: 11px; font-weight: 500; color: var(--muted); }
 
 /* ---------------------------------------------------------------- camera stage */
 body.cam-stage-open { overflow: hidden; }
