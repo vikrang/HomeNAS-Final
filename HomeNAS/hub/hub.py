@@ -4456,17 +4456,29 @@ def camera_records(cam, day, ttl=30):
         if not m:
             raise RuntimeError("DVR did not open a recording list")
         obj = m.group(1)
+        try:
+            nxt = (datetime.datetime.strptime(day, "%Y-%m-%d")
+                   + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        except ValueError:
+            nxt = day
         q = urllib.parse.urlencode({
             "action": "findFile", "object": obj,
             "condition.Channel": cam["channel"],
             "condition.StartTime": day + " 00:00:00",
-            "condition.EndTime": day + " 23:59:59",
+            # The XVR (4.001) returns only the first hour or two of the day
+            # when EndTime is 23:59:59, so ask up to the next midnight instead.
+            "condition.EndTime": nxt + " 00:00:00",
         })
-        text = _dvr_text(cam, "/cgi-bin/mediaFileFind.cgi?" + q, 4096)
-        if "OK" not in text:
+        try:
+            text = _dvr_text(cam, "/cgi-bin/mediaFileFind.cgi?" + q, 4096)
+        except urllib.error.HTTPError as e:
+            if e.code != 400:
+                raise
+            text = ""  # the DVR answers 400 when that range has no recordings
+        if text and "OK" not in text:
             raise RuntimeError("DVR refused the recording query")
         items = {}
-        for _ in range(40):
+        for _ in range(40 if text else 0):
             q = urllib.parse.urlencode({"action": "findNextFile", "object": obj,
                                         "count": 100})
             text = _dvr_text(cam, "/cgi-bin/mediaFileFind.cgi?" + q, 1048576)
@@ -4483,6 +4495,8 @@ def camera_records(cam, day, ttl=30):
                 continue
             if not it.get("FilePath") or not it.get("StartTime") or not it.get("EndTime"):
                 continue
+            if it["StartTime"][:10] != day:
+                continue  # the next-midnight query can spill into the following day
             try:
                 size = int(it.get("Length") or 0)
             except ValueError:
