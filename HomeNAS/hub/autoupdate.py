@@ -208,7 +208,15 @@ def check(force=False):
     now = time.time()
     with _check_lock:
         if not force and _check_cache["data"] is not None and now - _check_cache["ts"] < 600:
-            return _check_cache["data"]
+            cached = dict(_check_cache["data"])
+            head = cached.get("head") or {}
+            if head.get("ok") and head.get("sha"):
+                # The state can change without a new GitHub fetch (an update
+                # just finished, or a fresh install adopted its baseline).
+                with _state_lock:
+                    state_sha = str(state_load().get("sha") or "")
+                cached["available"] = bool(state_sha) and state_sha != head["sha"]
+            return cached
     head = fetch_head()
     data = {"ok": bool(head.get("ok")), "checked": int(now), "head": head,
             "available": False, "error": head.get("error") or ""}

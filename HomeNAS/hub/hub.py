@@ -48,7 +48,7 @@ from pathlib import Path
 
 import autoupdate  # hub/autoupdate.py - GitHub auto-update helpers
 
-VERSION = "3.5.0"
+VERSION = "3.5.1"
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config"
 DATA = ROOT / "data"
@@ -2663,7 +2663,7 @@ def lan_scan(force=False):
 # ---------------------------------------------------------------- updates
 
 UPDATE_FEED = "https://raw.githubusercontent.com/vikrang/HomeNAS-Final/main/HomeNAS/version.json"
-_update_cache = {"ts": 0.0, "data": None}
+_update_cache = {"ts": 0.0, "data": None, "best": None}
 _update_lock = threading.Lock()
 
 
@@ -2687,11 +2687,50 @@ def update_info():
             % (primary_ip(), HUB_PORT)}
 
 
+def _git_view(g):
+    head = g.get("head") or {}
+    return {"ok": bool(g.get("ok")), "available": bool(g.get("available")),
+            "sha": head.get("sha") or "", "short": (head.get("sha") or "")[:7],
+            "version": head.get("version") or "", "date": head.get("date") or "",
+            "message": head.get("message") or "", "checked": g.get("checked") or 0,
+            "error": g.get("error") or ""}
+
+
+def _update_payload(best, git, now):
+    source, url, zip_url = best["label"], best["url"], best["zip"]
+    latest = best["version"]
+    if git["available"]:
+        hv = git["version"]
+        if hv and _ver_tuple(hv) > _ver_tuple(latest):
+            latest = hv
+        source = "GitHub main"
+        url = "https://github.com/vikrang/HomeNAS-Final/commits/main"
+        zip_url = ""
+    update = _ver_tuple(latest) > _ver_tuple(VERSION) or git["available"]
+    key = ("git-" + git["sha"]) if (git["available"] and git["sha"]) else latest
+    return {"ok": True, "current": VERSION, "latest": latest,
+            "update": update, "source": source, "url": url, "zip": zip_url,
+            "key": key, "git": git, "auto": autoupdate.state_view(),
+            "checked": int(now)}
+
+
 def update_check(force=False):
     with _update_lock:
         now = time.time()
         if not force and _update_cache["data"] and now - _update_cache["ts"] < 600:
-            return _update_cache["data"]
+            best = _update_cache["best"]
+            if best is None:
+                return _update_cache["data"]
+            # The cached answer may predate an auto-update finishing (or an
+            # opt-out), so re-read the local state on every cached call; this
+            # is cheap and the git check itself stays cached.
+            try:
+                git = _git_view(autoupdate.check(False))
+            except Exception as e:
+                git = _git_view({"ok": False, "error": str(e) or e.__class__.__name__})
+            data = _update_payload(best, git, now)
+            _update_cache["data"] = data
+            return data
         best = {"version": VERSION, "label": host_name(), "url": "", "zip": ""}
         feed = _fetch_json(UPDATE_FEED)
         if feed and feed.get("version"):
@@ -2722,34 +2761,13 @@ def update_check(force=False):
                     if cand and _ver_tuple(cand["version"]) > _ver_tuple(best["version"]):
                         best = cand
         # Git check: the newest commit on GitHub main is the live build.
-        git = {"ok": False, "available": False, "sha": "", "short": "", "version": "",
-               "date": "", "message": "", "checked": 0, "error": ""}
         try:
-            g = autoupdate.check(force)
-            head = g.get("head") or {}
-            git = {"ok": bool(g.get("ok")), "available": bool(g.get("available")),
-                   "sha": head.get("sha") or "", "short": (head.get("sha") or "")[:7],
-                   "version": head.get("version") or "", "date": head.get("date") or "",
-                   "message": head.get("message") or "", "checked": g.get("checked") or 0,
-                   "error": g.get("error") or ""}
+            git = _git_view(autoupdate.check(force))
         except Exception as e:
-            git["error"] = str(e) or e.__class__.__name__
-        source, url, zip_url = best["label"], best["url"], best["zip"]
-        latest = best["version"]
-        if git["available"]:
-            hv = git["version"]
-            if hv and _ver_tuple(hv) > _ver_tuple(latest):
-                latest = hv
-            source = "GitHub main"
-            url = "https://github.com/vikrang/HomeNAS-Final/commits/main"
-            zip_url = ""
-        update = _ver_tuple(latest) > _ver_tuple(VERSION) or git["available"]
-        key = ("git-" + git["sha"]) if (git["available"] and git["sha"]) else latest
-        data = {"ok": True, "current": VERSION, "latest": latest,
-                "update": update, "source": source, "url": url, "zip": zip_url,
-                "key": key, "git": git, "auto": autoupdate.state_view(),
-                "checked": int(now)}
+            git = _git_view({"ok": False, "error": str(e) or e.__class__.__name__})
+        data = _update_payload(best, git, now)
         _update_cache["ts"] = now
+        _update_cache["best"] = best
         _update_cache["data"] = data
         return data
 

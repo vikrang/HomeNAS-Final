@@ -2287,11 +2287,18 @@ function updateBusy(d) {
   return ["downloading", "extracting", "restarting"].indexOf(a.phase) >= 0;
 }
 
+function scheduleUpdateRecheck() {
+  if (state._updateTimer || (state._updateTries || 0) >= 40) return;
+  state._updateTries = (state._updateTries || 0) + 1;
+  state._updateTimer = setTimeout(() => { state._updateTimer = null; checkUpdate(false); }, 3000);
+}
+
 async function checkUpdate(force = false) {
   let d;
   try {
     d = await api("/api/update" + (force ? "?force=1" : ""));
   } catch (e) {
+    scheduleUpdateRecheck();
     return;
   }
   state.update = d;
@@ -2299,6 +2306,8 @@ async function checkUpdate(force = false) {
   const git = d.git || {};
   const auto = d.auto || {};
   const busy = updateBusy(d);
+  if (busy) scheduleUpdateRecheck();
+  else state._updateTries = 0;
   if ($("#brandVer")) $("#brandVer").textContent = ver;
   if ($("#verBadge")) $("#verBadge").textContent = ver;
   if ($("#verLine")) $("#verLine").textContent = `This PC runs HomeNAS ${ver}.`;
