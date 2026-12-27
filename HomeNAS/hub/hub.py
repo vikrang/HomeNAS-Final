@@ -2860,6 +2860,7 @@ def _hub_exit_for_update():
 def auto_update_loop():
     """Background thread: check GitHub main every AUTO_CHECK_EVERY seconds."""
     time.sleep(25)  # let the hub settle after starting
+    first = True
     while True:
         try:
             st = autoupdate.state_load()
@@ -2870,8 +2871,15 @@ def auto_update_loop():
                     log("auto-update: GitHub main has a newer build (%s)"
                         % ((head.get("sha") or "")[:7] or head.get("version") or "?"))
                     auto_update_apply(head)
+                elif first:
+                    # GitHub can still answer with the previous commit for a
+                    # minute after a push; look once more before the long sleep.
+                    first = False
+                    time.sleep(75)
+                    continue
         except Exception as e:
             log("auto-update check failed: %r" % e)
+        first = False
         time.sleep(AUTO_CHECK_EVERY)
 
 
